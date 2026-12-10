@@ -1,0 +1,17 @@
+node_modules/
+dist/
+release/
+out/
+*.log
+
+# 全量词库由 scripts/build-dict.mjs 生成，58MB 不入库
+resources/word-dict-full.txt
+
+# 本地数据文件不入库（正式运行时存放在系统 userData 目录）
+data.json
+data.json.tmp
+data.json.corrupt-*
+
+# 本地开发记录（含本机绝对路径），不随公开仓库发布
+AGENTS.md
+MEMORY.md

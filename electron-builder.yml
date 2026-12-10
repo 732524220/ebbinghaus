@@ -1,0 +1,35 @@
+# electron-builder 打包配置
+# 用法：npm run package（后续在 package.json 中接上 electron-builder）
+appId: com.ebbinghaus.app
+productName: 学！
+directories:
+  output: release
+  buildResources: build
+files:
+  - out/**/*
+  - assets/**/*
+  - package.json
+extraResources:
+  - from: resources/word-dict-full.txt
+    to: word-dict-full.txt
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  artifactName: Ebbinghaus-Setup-${version}.${ext}
+  oneClick: false
+  perMachine: false
+  # 固定卸载 GUID（默认由 appId 推导：com.ebbinghaus.app → 下面这个值）。
+  # 安装包升级时会按它在注册表里找到旧版本，先静默卸载再写入新文件；
+  # 以后改名（如 1.0「学！」）或调整 appId 时也不改它，否则旧版会被当成另一个应用而残留。
+  guid: f83d3223-cc5e-5be6-a10a-1295c135c7ab
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+portable:
+  artifactName: Ebbinghaus-Portable-${version}.${ext}

@@ -1,0 +1,898 @@
+// 讲义窗：导入 PDF / Word、核对/修正标题、勾选本次学习范围并加入复习
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { Heading, Source } from "../../lib/types.ts";
+import {
+  analyzeLines,
+  buildUnits,
+  type HeadingUnit,
+  type OutlineHeading,
+  type TextLine,
+} from "../../lib/pdf-headings.ts";
+import { extractLines, openPdf, renderPageJpeg, type PdfHandle } from "./pdf.ts";
+import { parseDocxFile } from "./docx.ts";
+import { PageAnnotator } from "./PageAnnotator";
+import { todayKey } from "../../lib/scheduler.ts";
+
+/** 界面上可编辑的标题 */
+interface DraftHeading {
+  id: string;
+  level: 1 | 2;
+  title: string;
+  page: number;
+  lineIndex: number;
+  inline: string;
+  /** PDF 重新解析失败时，保存沿用原正文 */
+  content: string;
+}
+
+const EMPTY_MANUAL = { title: "", page: 1, level: 2 as 1 | 2 };
+
+function toDraft(heading: Heading): DraftHeading {
+  return {
+    id: heading.id,
+    level: heading.level,
+    title: heading.title,
+    page: heading.page,
+    lineIndex: heading.lineIndex,
+    inline: heading.inline,
+    content: heading.content,
+  };
+}
+
+export function ImportPdf() {
+  const [sources, setSources] = useState<Source[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<DraftHeading[]>([]);
+  const [lines, setLines] = useState<TextLine[]>([]);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  const [error, setError] = useState("");
+  const [unsaved, setUnsaved] = useState(false);
+  const [learnedOn, setLearnedOn] = useState(() => todayKey());
+  const [manual, setManual] = useState(EMPTY_MANUAL);
+  // 新导入但还没保存的讲义，保存时需要把原始字节交给主进程
+  const [pending, setPending] = useState<{
+    fileName: string;
+    data: Uint8Array;
+    pageCount: number;
+    kind: "pdf" | "docx";
+  } | null>(null);
+
+  const docRef = useRef<PdfHandle | null>(null);
+  // 防止快速切换讲义时旧解析结果覆盖新结果
+  const loadToken = useRef(0);
+  // 页图预览与标注
+  const [previewPage, setPreviewPage] = useState(1);
+  const [previewUrl, setPreviewUrl] = useState("");
+  const [previewError, setPreviewError] = useState("");
+  const [annotating, setAnnotating] = useState(false);
+  // 文档打开 / 销毁时递增，通知预览重新渲染当前页
+  const [docVersion, setDocVersion] = useState(0);
+
+  const activeSource = sources.find((source) => source.id === activeId) ?? null;
+  // 当前讲义是不是 Word 文档；docx 没有页码和页图
+  const isDocx = (pending?.kind ?? activeSource?.kind ?? "pdf") === "docx";
+  const pageCount = pending?.pageCount ?? activeSource?.pageCount ?? 0;
+
+  async function refreshSources(): Promise<Source[]> {
+    const list = await window.ebbinghaus.listSources();
+    setSources(list);
+    return list;
+  }
+
+  useEffect(() => {
+    void refreshSources();
+    return () => {
+      void docRef.current?.destroy();
+    };
+  }, []);
+
+  // 预览页图：按需渲染当前页；翻页就能看到并标注任意一页
+  useEffect(() => {
+    if (isDocx || pageCount === 0) {
+      setPreviewUrl("");
+      return;
+    }
+    const doc = docRef.current;
+    if (!doc) {
+      setPreviewUrl("");
+      return;
+    }
+    let cancelled = false;
+    setPreviewError("");
+    setPreviewUrl("");
+    renderPageJpeg(doc.doc, Math.min(previewPage, pageCount))
+      .then((url) => {
+        if (!cancelled) {
+          setPreviewUrl(url);
+        }
+      })
+      .catch((caught: unknown) => {
+        if (!cancelled) {
+          setPreviewError(caught instanceof Error ? caught.message : "页图渲染失败");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [docVersion, previewPage, pageCount, isDocx]);
+
+  // 换讲义后页码可能越界，拉回最后一页
+  useEffect(() => {
+    if (pageCount > 0 && previewPage > pageCount) {
+      setPreviewPage(pageCount);
+    }
+  }, [pageCount, previewPage]);
+
+  /** 换一份 PDF 时释放上一份文档 */
+  async function useDocument(next: PdfHandle | null): Promise<void> {
+    if (docRef.current && docRef.current !== next) {
+      const previous = docRef.current;
+      docRef.current = null;
+      await previous.destroy().catch(() => undefined);
+    }
+    docRef.current = next;
+    setDocVersion((value) => value + 1);
+  }
+
+  /** 切换讲义前确认，避免丢掉手工修正 */
+  function confirmSwitch(): boolean {
+    if (!unsaved) {
+      return true;
+    }
+    return window.confirm("当前有未保存的标题修改，继续会丢失，确定吗？");
+  }
+
+  async function importNew(): Promise<void> {
+    if (busy) {
+      return;
+    }
+    setError("");
+    const picked = await window.ebbinghaus.pickSource();
+    if (!picked) {
+      return;
+    }
+    if (!confirmSwitch()) {
+      return;
+    }
+    const lower = picked.fileName.toLowerCase();
+    const kind = lower.endsWith(".docx") ? "docx" : lower.endsWith(".pdf") ? "pdf" : "";
+    if (!kind) {
+      setError("只支持 PDF 和 docx；旧版 .doc 请用 Word/WPS 另存为 .docx 再导入");
+      return;
+    }
+    const token = ++loadToken.current;
+    setBusy(true);
+    try {
+      if (kind === "docx") {
+        setStatus("正在解析 Word 文档…");
+        const analysis = parseDocxFile(picked.data);
+        if (token !== loadToken.current) {
+          return;
+        }
+        await useDocument(null);
+        setLines(analysis.lines);
+        setDrafts(
+          analysis.headings.map((heading, index) => ({
+            id: `new-${index}`,
+            level: heading.level,
+            title: heading.title,
+            page: heading.page,
+            lineIndex: heading.lineIndex,
+            inline: heading.inline,
+            content: "",
+          })),
+        );
+        setPending({ fileName: picked.fileName, data: picked.data, pageCount: 0, kind });
+        setActiveId(null);
+        setSelected(new Set());
+        setUnsaved(true);
+        setPreviewPage(1);
+        setPreviewUrl("");
+        setAnnotating(false);
+        setStatus(`《${picked.fileName}》识别出 ${analysis.headings.length} 个标题`);
+        return;
+      }
+
+      setStatus("正在打开 PDF…");
+      // pdf.js 会转移 buffer，传副本，原始字节留给保存
+      const doc = await openPdf(picked.data.slice());
+      if (token !== loadToken.current) {
+        await doc.destroy();
+        return;
+      }
+      const extracted = await extractLines(doc.doc, (page, total) => {
+        if (token === loadToken.current) {
+          setStatus(`正在解析 ${page}/${total} 页…`);
+        }
+      });
+      if (token !== loadToken.current) {
+        await doc.destroy();
+        return;
+      }
+      await useDocument(doc);
+      const analysis = analyzeLines(extracted);
+      setLines(analysis.lines);
+      setDrafts(
+        analysis.headings.map((heading, index) => ({
+          id: `new-${index}`,
+          level: heading.level,
+          title: heading.title,
+          page: heading.page,
+          lineIndex: heading.lineIndex,
+          inline: heading.inline,
+          content: "",
+        })),
+      );
+      setPending({
+        fileName: picked.fileName,
+        data: picked.data,
+        pageCount: doc.pageCount,
+        kind: "pdf",
+      });
+      setActiveId(null);
+      setSelected(new Set());
+      setUnsaved(true);
+      setPreviewPage(1);
+      setPreviewUrl("");
+      setAnnotating(false);
+      setStatus(
+        `《${picked.fileName}》共 ${doc.pageCount} 页，识别出 ${analysis.headings.length} 个标题`,
+      );
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "讲义解析失败");
+      setStatus("");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openSource(source: Source): Promise<void> {
+    if (busy || (source.id === activeId && !pending)) {
+      return;
+    }
+    if (!confirmSwitch()) {
+      return;
+    }
+    const token = ++loadToken.current;
+    setError("");
+    setBusy(true);
+    setStatus(`正在打开《${source.fileName}》…`);
+    setActiveId(source.id);
+    setPending(null);
+    setSelected(new Set());
+    try {
+      const stored = await window.ebbinghaus.listHeadings(source.id);
+      setDrafts(stored.map(toDraft));
+      setUnsaved(false);
+      setPreviewPage(stored[0]?.page ?? 1);
+      setPreviewUrl("");
+      setPreviewError("");
+      setAnnotating(false);
+
+      const bytes = await window.ebbinghaus.readSource(source.id);
+      if ((source.kind ?? "pdf") === "docx") {
+        const analysis = parseDocxFile(bytes);
+        if (token !== loadToken.current) {
+          return;
+        }
+        await useDocument(null);
+        setLines(analysis.lines);
+        setStatus(`${stored.length} 个标题 · 可直接勾选标题加入复习`);
+        return;
+      }
+
+      const doc = await openPdf(bytes.slice());
+      if (token !== loadToken.current) {
+        await doc.destroy();
+        return;
+      }
+      const extracted = await extractLines(doc.doc, (page, total) => {
+        if (token === loadToken.current) {
+          setStatus(`正在解析 ${page}/${total} 页…`);
+        }
+      });
+      if (token !== loadToken.current) {
+        await doc.destroy();
+        return;
+      }
+      await useDocument(doc);
+      setLines(extracted);
+      setStatus(`${stored.length} 个标题 · ${source.pageCount} 页 · 可直接勾选标题加入复习`);
+    } catch (cause) {
+      // 原文件打不开时仍可使用已保存的标题和正文
+      await useDocument(null);
+      setLines([]);
+      setStatus("讲义无法重新解析，仍可使用已保存的标题与正文");
+      setError(cause instanceof Error ? cause.message : "读取讲义失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const orderedDrafts = useMemo(
+    () => [...drafts].sort((left, right) => left.lineIndex - right.lineIndex),
+    [drafts],
+  );
+
+  const units = useMemo(
+    () =>
+      buildUnits(
+        lines,
+        orderedDrafts.map<OutlineHeading>((draft) => ({
+          level: draft.level,
+          title: draft.title,
+          page: draft.page,
+          lineIndex: draft.lineIndex,
+          inline: draft.inline,
+        })),
+      ),
+    [lines, orderedDrafts],
+  );
+
+  /** 标题 id -> 切分结果，用于显示正文长度 */
+  const unitByDraft = useMemo(() => {
+    const map = new Map<string, HeadingUnit>();
+    orderedDrafts.forEach((draft, index) => {
+      const unit = units[index];
+      if (unit) {
+        map.set(draft.id, unit);
+      }
+    });
+    return map;
+  }, [orderedDrafts, units]);
+
+  // 每个标题按层级归到所属大标题下
+  const groups = useMemo(() => {
+    const result: Array<{ chapter: DraftHeading | null; items: DraftHeading[] }> = [];
+    for (const draft of orderedDrafts) {
+      if (draft.level === 1) {
+        result.push({ chapter: draft, items: [] });
+      } else {
+        const last = result[result.length - 1];
+        if (last) {
+          last.items.push(draft);
+        } else {
+          result.push({ chapter: null, items: [draft] });
+        }
+      }
+    }
+    return result;
+  }, [orderedDrafts]);
+
+  function markEdited(): void {
+    setUnsaved(true);
+  }
+
+  function updateDraft(id: string, patch: Partial<DraftHeading>): void {
+    setDrafts((current) =>
+      current.map((draft) => (draft.id === id ? { ...draft, ...patch } : draft)),
+    );
+    markEdited();
+  }
+
+  function deleteDraft(id: string): void {
+    setDrafts((current) => current.filter((draft) => draft.id !== id));
+    setSelected((current) => {
+      const next = new Set(current);
+      next.delete(id);
+      return next;
+    });
+    markEdited();
+  }
+
+  function toggleLevel(id: string): void {
+    const current = drafts.find((draft) => draft.id === id);
+    const nextLevel = current?.level === 1 ? 2 : 1;
+    setDrafts((list) =>
+      list.map((draft) => (draft.id === id ? { ...draft, level: nextLevel } : draft)),
+    );
+    // 变成大标题后不能作为单元勾选，清掉遗留的勾选状态
+    if (nextLevel === 1) {
+      setSelected((list) => {
+        const next = new Set(list);
+        next.delete(id);
+        return next;
+      });
+    }
+    markEdited();
+  }
+
+  function toggleSelected(id: string, checked: boolean): void {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (checked) {
+        next.add(id);
+      } else {
+        next.delete(id);
+      }
+      return next;
+    });
+  }
+
+  function toggleChapter(items: DraftHeading[], checked: boolean): void {
+    setSelected((current) => {
+      const next = new Set(current);
+      for (const item of items) {
+        if (checked) {
+          next.add(item.id);
+        } else {
+          next.delete(item.id);
+        }
+      }
+      return next;
+    });
+  }
+
+  function addManual(): void {
+    const title = manual.title.trim();
+    if (!title) {
+      return;
+    }
+    // 手工标题放在该页第一行之前；docx 没有页码，直接放到末尾
+    const lineIndex = isDocx
+      ? lines.length
+      : lines.findIndex((line) => line.page >= manual.page);
+    const index = lineIndex === -1 ? lines.length : lineIndex;
+    setDrafts((current) =>
+      current.concat({
+        id: `manual-${Date.now()}`,
+        level: manual.level,
+        title,
+        page: isDocx ? 1 : Math.max(1, manual.page),
+        lineIndex: index,
+        inline: "",
+        content: "",
+      }),
+    );
+    setManual(EMPTY_MANUAL);
+    markEdited();
+  }
+
+  /** 把当前编辑结果整理成主进程需要的 payload */
+  function buildPayload() {
+    return units.map((unit, index) => {
+      const draft = orderedDrafts[index];
+      const isNew = draft.id.startsWith("new-") || draft.id.startsWith("manual-");
+      return {
+        id: isNew ? undefined : draft.id,
+        level: unit.level,
+        title: unit.title,
+        chapter:
+          unit.chapter === "未分章"
+            ? activeSource?.fileName.replace(/\.(pdf|docx)$/i, "") || "讲义"
+            : unit.chapter,
+        path:
+          unit.chapter === "未分章"
+            ? `${activeSource?.fileName.replace(/\.(pdf|docx)$/i, "") || "讲义"} > ${unit.title}`
+            : unit.path,
+        page: unit.page,
+        lineIndex: unit.lineIndex,
+        inline: draft.inline,
+        // PDF 不可用时沿用保存过的正文，避免保存把内容清空
+        content: lines.length > 0 ? unit.content : draft.content,
+      };
+    });
+  }
+
+  async function saveOutline(): Promise<void> {
+    if (busy || drafts.length === 0) {
+      return;
+    }
+    setBusy(true);
+    setError("");
+    setStatus("正在保存标题结构…");
+    try {
+      if (pending) {
+        const result = await window.ebbinghaus.createSource({
+          fileName: pending.fileName,
+          data: pending.data,
+          pageCount: pending.pageCount,
+          headings: buildPayload(),
+          kind: pending.kind,
+        });
+        setPending(null);
+        setActiveId(result.source.id);
+        setDrafts(result.headings.map(toDraft));
+        await refreshSources();
+      } else if (activeId) {
+        const headings = await window.ebbinghaus.updateHeadings(activeId, buildPayload());
+        setDrafts(headings.map(toDraft));
+      }
+      setUnsaved(false);
+      setSelected(new Set());
+      setStatus("标题结构已保存，勾选这次学到的标题后加入复习");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "保存失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function addToReview(): Promise<void> {
+    if (busy || !activeId || unsaved || selected.size === 0) {
+      return;
+    }
+    const ids = [...selected];
+    setBusy(true);
+    setError("");
+    try {
+      const images: Record<string, string> = {};
+      const doc = docRef.current;
+      if (doc) {
+        let done = 0;
+        for (const id of ids) {
+          const draft = drafts.find((item) => item.id === id);
+          if (!draft) {
+            continue;
+          }
+          setStatus(`正在生成页图 ${done + 1}/${ids.length}…`);
+          try {
+            images[id] = await renderPageJpeg(doc.doc, draft.page);
+          } catch {
+            // 单页渲染失败不影响其它单元，复习时只显示文字
+          }
+          done += 1;
+        }
+      }
+      const items = await window.ebbinghaus.createUnits({
+        sourceId: activeId,
+        headingIds: ids,
+        learnedOn,
+        images,
+      });
+      setSelected(new Set());
+      setStatus(`已加入 ${items.length} 个单元，明天开始复习`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "加入复习失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeSource(): Promise<void> {
+    if (!activeId || busy) {
+      return;
+    }
+    const source = sources.find((item) => item.id === activeId);
+    if (!source) {
+      return;
+    }
+    const confirmed = window.confirm(`删除《${source.fileName}》？已加入复习的条目会保留。`);
+    if (!confirmed) {
+      return;
+    }
+    await window.ebbinghaus.deleteSource(activeId);
+    await useDocument(null);
+    setActiveId(null);
+    setDrafts([]);
+    setLines([]);
+    setSelected(new Set());
+    setStatus("讲义已删除");
+    await refreshSources();
+  }
+
+  return (
+    <div className="panel import-panel">
+      <header className="drag-region import-header">
+        <div>
+          <h1 className="panel-title">讲义</h1>
+          <p className="panel-hint">导入一次 PDF 或 Word，以后按标题勾选每次学到的内容</p>
+        </div>
+        <button
+          className="icon-button no-drag"
+          aria-label="关闭"
+          onClick={() => window.ebbinghaus.hideWindow()}
+        >
+          ×
+        </button>
+      </header>
+
+      <div className="import-body">
+        <aside className="source-column no-drag">
+          <button className="primary-button" onClick={() => void importNew()} disabled={busy}>
+            导入 PDF / Word
+          </button>
+
+          <div className="source-list">
+            {sources.length === 0 ? (
+              <p className="footnote">还没有导入讲义。</p>
+            ) : (
+              sources.map((source) => (
+                <button
+                  key={source.id}
+                  className={`source-item${source.id === activeId ? " active" : ""}`}
+                  onClick={() => void openSource(source)}
+                  disabled={busy}
+                  title={source.fileName}
+                >
+                  <span className="source-name">{source.fileName}</span>
+                  <span className="source-meta">
+                    {source.kind === "docx" ? "Word" : `${source.pageCount} 页`}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+
+          {activeId ? (
+            <button className="link-button danger no-drag" onClick={() => void removeSource()}>
+              删除这份讲义
+            </button>
+          ) : null}
+        </aside>
+
+        <main className="outline-column no-drag">
+          {drafts.length === 0 ? (
+            <div className="empty">
+              <p>{busy ? status : "选择左侧讲义，或导入一份新的 PDF / Word 文档。"}</p>
+              {error ? <p className="error">{error}</p> : null}
+            </div>
+          ) : (
+            <>
+              <div className="outline-toolbar">
+                <div>
+                  <span className="outline-name">
+                    {pending?.fileName ?? activeSource?.fileName ?? "未保存的讲义"}
+                  </span>
+                  <span className="outline-meta">
+                    {drafts.length} 个标题
+                    {unsaved ? " · 有未保存的修改" : ""}
+                  </span>
+                </div>
+                <button
+                  className="reveal-button"
+                  onClick={() => void saveOutline()}
+                  disabled={busy || !unsaved}
+                >
+                  保存标题结构
+                </button>
+              </div>
+
+              {status ? <p className="panel-hint">{status}</p> : null}
+              {error ? <p className="error">{error}</p> : null}
+
+              <div className="outline-list">
+                {groups.map((group, groupIndex) => {
+                  const contentLength = group.items.reduce((sum, item) => {
+                    const unit = unitByDraft.get(item.id);
+                    return (
+                      sum + (lines.length > 0 && unit ? unit.content.length : item.content.length)
+                    );
+                  }, 0);
+                  const allSelected =
+                    group.items.length > 0 && group.items.every((item) => selected.has(item.id));
+                  const someSelected = group.items.some((item) => selected.has(item.id));
+
+                  return (
+                    <section className="chapter-block" key={group.chapter?.id ?? `g-${groupIndex}`}>
+                      {group.chapter ? (
+                        <div className="chapter-row">
+                          <input
+                            type="checkbox"
+                            checked={allSelected}
+                            ref={(input) => {
+                              if (input) {
+                                input.indeterminate = someSelected && !allSelected;
+                              }
+                            }}
+                            onChange={(event) =>
+                              toggleChapter(group.items, event.target.checked)
+                            }
+                            disabled={group.items.length === 0}
+                            title="全选本章"
+                          />
+                          <button
+                            className="level-button"
+                            onClick={() => toggleLevel(group.chapter!.id)}
+                            title="切换为大标题 / 小标题"
+                          >
+                            章
+                          </button>
+                          <input
+                            className="title-input chapter-title-input"
+                            value={group.chapter.title}
+                            onChange={(event) =>
+                              updateDraft(group.chapter!.id, { title: event.target.value })
+                            }
+                          />
+                          <span className="row-meta">
+                            {isDocx ? `${contentLength} 字` : `P${group.chapter.page} · ${contentLength} 字`}
+                          </span>
+                          <button
+                            className="icon-button"
+                            title="删除标题（正文并入上一节）"
+                            onClick={() => deleteDraft(group.chapter!.id)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ) : null}
+
+                      {group.items.map((item) => {
+                        const unit = unitByDraft.get(item.id);
+                        return (
+                          <div className="heading-row" key={item.id}>
+                            <input
+                              type="checkbox"
+                              checked={selected.has(item.id)}
+                              onChange={(event) => toggleSelected(item.id, event.target.checked)}
+                            />
+                            <button
+                              className="level-button"
+                              onClick={() => toggleLevel(item.id)}
+                              title="切换为大标题 / 小标题"
+                            >
+                              节
+                            </button>
+                            <input
+                              className="title-input"
+                              value={item.title}
+                              onChange={(event) =>
+                                updateDraft(item.id, { title: event.target.value })
+                              }
+                            />
+                            <span className="row-meta">
+                              {isDocx ? "" : `P${item.page} · `}
+                              {lines.length > 0 && unit ? unit.content.length : item.content.length} 字
+                            </span>
+                            <button
+                              className="icon-button"
+                              title="删除标题（正文并入上一节）"
+                              onClick={() => deleteDraft(item.id)}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </section>
+                  );
+                })}
+              </div>
+
+              <div className="manual-add">
+                <span className="footnote">漏识别？手动补一个：</span>
+                <select
+                  value={manual.level}
+                  onChange={(event) =>
+                    setManual((current) => ({
+                      ...current,
+                      level: Number(event.target.value) === 1 ? 1 : 2,
+                    }))
+                  }
+                >
+                  <option value={2}>小标题</option>
+                  <option value={1}>大标题</option>
+                </select>
+                <input
+                  className="title-input"
+                  placeholder="标题文字"
+                  value={manual.title}
+                  onChange={(event) =>
+                    setManual((current) => ({ ...current, title: event.target.value }))
+                  }
+                />
+                {isDocx ? null : (
+                  <input
+                    className="page-input"
+                    type="number"
+                    min={1}
+                    max={pending?.pageCount ?? activeSource?.pageCount ?? 9999}
+                    value={manual.page}
+                    onChange={(event) =>
+                      setManual((current) => ({
+                        ...current,
+                        page: Number(event.target.value) || 1,
+                      }))
+                    }
+                  />
+                )}
+                <button className="reveal-button" onClick={addManual}>
+                  添加
+                </button>
+              </div>
+
+              <footer className="import-footer">
+                <span className="panel-hint">
+                  已选 {selected.size} 个标题
+                  {unsaved ? " · 先保存结构" : ""}
+                </span>
+                <label className="date-field">
+                  <span>学习日期</span>
+                  <input
+                    className="date-input"
+                    type="date"
+                    value={learnedOn}
+                    max={todayKey()}
+                    onChange={(event) => setLearnedOn(event.target.value)}
+                  />
+                </label>
+                <button
+                  className="primary-button"
+                  onClick={() => void addToReview()}
+                  disabled={busy || unsaved || !activeId || selected.size === 0}
+                >
+                  加入复习
+                </button>
+              </footer>
+            </>
+          )}
+        </main>
+
+        {isDocx || (!pending && !activeId) ? null : (
+          <aside className="preview-column no-drag">
+            <div className="preview-toolbar">
+              <button
+                className="preview-nav"
+                title="上一页"
+                onClick={() => setPreviewPage((value) => Math.max(1, value - 1))}
+                disabled={previewPage <= 1}
+              >
+                ‹
+              </button>
+              <input
+                className="preview-page-input"
+                type="number"
+                min={1}
+                max={pageCount || 1}
+                value={previewPage}
+                onChange={(event) => {
+                  const value = Number(event.target.value);
+                  if (Number.isInteger(value) && value >= 1) {
+                    setPreviewPage(Math.min(pageCount || 1, value));
+                  }
+                }}
+              />
+              <span className="meta">/ {pageCount || "?"} 页</span>
+              <button
+                className="preview-nav"
+                title="下一页"
+                onClick={() => setPreviewPage((value) => Math.min(pageCount || value, value + 1))}
+                disabled={pageCount === 0 || previewPage >= pageCount}
+              >
+                ›
+              </button>
+              {activeId && previewUrl ? (
+                <button
+                  className="link-button no-drag"
+                  onClick={() => setAnnotating((value) => !value)}
+                >
+                  {annotating ? "完成标注" : "标注"}
+                </button>
+              ) : null}
+            </div>
+
+            {previewUrl ? (
+              activeId ? (
+                <PageAnnotator
+                  sourceId={activeId}
+                  page={previewPage}
+                  imageUrl={previewUrl}
+                  editable={annotating}
+                  onDone={() => setAnnotating(false)}
+                />
+              ) : (
+                <div className="preview-unsaved">
+                  <img
+                    className="page-image"
+                    src={previewUrl}
+                    alt={`第 ${previewPage} 页`}
+                  />
+                  <p className="footnote">先保存标题结构，再给页图标注</p>
+                </div>
+              )
+            ) : (
+              <div className="preview-empty">
+                <p className="footnote">
+                  {previewError || (busy ? status || "正在解析讲义…" : "正在渲染页图…")}
+                </p>
+              </div>
+            )}
+          </aside>
+        )}
+      </div>
+    </div>
+  );
+}
