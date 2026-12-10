@@ -2,6 +2,7 @@
 import type { Grade, Heading, HeadingDraft, Item, Source, WordEntry } from "../../lib/types.ts";
 import type { ImportResult, ImportRow } from "../../lib/csv.ts";
 import type { AnnotationDoc } from "../../lib/annotations.ts";
+import type { UpdateState } from "../../lib/update.ts";
 
 export interface EbbinghausApi {
   addItem(input: {
@@ -75,6 +76,8 @@ export interface EbbinghausApi {
   openDataDir(): void;
   onItemsChanged(callback: () => void): () => void;
   onReset(callback: () => void): () => void;
+  onUpdateState(callback: (state: UpdateState) => void): () => void;
+  openUpdatePage(): void;
 }
 
 declare global {

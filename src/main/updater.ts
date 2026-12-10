@@ -4,11 +4,16 @@ import { app, dialog, shell } from "electron";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import electronUpdater from "electron-updater";
+import { closeUpdateWindow, pushUpdateState, showUpdateWindow } from "./update-window.ts";
 
 // electron-updater 是 CommonJS 包，ESM 下不能命名导入，只能从默认导出解构
 const { autoUpdater } = electronUpdater;
 
 const RELEASES_URL = "https://github.com/732524220/ebbinghaus/releases/latest";
+
+// 正在下载的版本；空字符串表示当前没有下载任务
+let downloadingVersion = "";
+let lastProgressAt = 0;
 
 /** 安装在重启前记下的目标版本，用于判断下次启动是不是旧版本 */
 interface PendingUpdate {
@@ -75,12 +80,60 @@ export function startAutoUpdate(): void {
   autoUpdater.autoInstallOnAppQuit = true;
   autoUpdater.logger = console;
 
-  autoUpdater.on("error", (error) => {
-    console.error("自动更新失败", error);
+  autoUpdater.on("update-available", (info) => {
+    downloadingVersion = info.version;
+    lastProgressAt = 0;
+    showUpdateWindow({
+      version: info.version,
+      phase: "downloading",
+      percent: 0,
+      bytesPerSecond: 0,
+      transferred: 0,
+      total: 0,
+    });
+  });
+
+  autoUpdater.on("download-progress", (progress) => {
+    if (!downloadingVersion) {
+      return;
+    }
+    // 进度事件很密，限制到大约每秒 8 次，避免无谓的 IPC
+    const now = Date.now();
+    if (now - lastProgressAt < 120 && progress.percent < 100) {
+      return;
+    }
+    lastProgressAt = now;
+    pushUpdateState({
+      version: downloadingVersion,
+      phase: "downloading",
+      percent: progress.percent,
+      bytesPerSecond: progress.bytesPerSecond,
+      transferred: progress.transferred,
+      total: progress.total,
+    });
   });
 
   autoUpdater.on("update-downloaded", (info) => {
+    downloadingVersion = "";
+    closeUpdateWindow();
     void handleDownloaded(info.version);
+  });
+
+  autoUpdater.on("error", (error) => {
+    console.error("自动更新失败", error);
+    if (!downloadingVersion) {
+      return;
+    }
+    pushUpdateState({
+      version: downloadingVersion,
+      phase: "error",
+      percent: 0,
+      bytesPerSecond: 0,
+      transferred: 0,
+      total: 0,
+      message: error instanceof Error ? error.message : String(error),
+    });
+    downloadingVersion = "";
   });
 
   setTimeout(check, FIRST_CHECK_DELAY);
@@ -147,6 +200,11 @@ export async function checkPendingUpdate(): Promise<void> {
   if (result.response === 0) {
     await shell.openExternal(RELEASES_URL);
   }
+}
+
+/** 打开 GitHub Releases 下载页，更新失败时的手动入口 */
+export function openReleasesPage(): void {
+  void shell.openExternal(RELEASES_URL);
 }
 
 /** 托盘里的「检查更新」，给用户一个手动入口 */

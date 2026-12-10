@@ -1,9 +1,10 @@
-// 根据窗口 hash 决定渲染哪个界面：#/quick-add、#/review、#/import、#/practice 或 #/manage
+// 根据窗口 hash 决定渲染哪个界面：#/quick-add、#/review、#/import、#/practice、#/manage 或 #/update
 import { ImportPdf } from "./ImportPdf";
 import { Manage } from "./Manage";
 import { Practice } from "./Practice";
 import { QuickAdd } from "./QuickAdd";
 import { Review } from "./Review";
+import { Update } from "./Update";
 
 export default function App() {
   const page = window.location.hash.replace(/^#\/?/, "") || "quick-add";
@@ -18,6 +19,9 @@ export default function App() {
   }
   if (page === "manage") {
     return <Manage />;
+  }
+  if (page === "update") {
+    return <Update />;
   }
   return <QuickAdd />;
 }

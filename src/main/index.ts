@@ -49,6 +49,7 @@ import { migrateUserData } from "./migrate.ts";
 import {
   checkForUpdatesManually,
   checkPendingUpdate,
+  openReleasesPage,
   startAutoUpdate,
 } from "./updater.ts";
 import { lookupFullDictionary } from "../lib/full-dict.ts";
@@ -965,6 +966,9 @@ function registerIpc(): void {
   ipcMain.on("window:hide", (event) => {
     BrowserWindow.fromWebContents(event.sender)?.hide();
   });
+
+  // 更新浮窗里的「打开下载页」
+  ipcMain.on("update:open-page", () => openReleasesPage());
 
   // 单词模式内容更高，由渲染层请求调整自身高度
   ipcMain.on("window:resize", (event, height: number) => {

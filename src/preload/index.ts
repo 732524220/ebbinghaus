@@ -3,6 +3,7 @@ import { contextBridge, ipcRenderer } from "electron";
 import type { Grade, Heading, HeadingDraft, Item, Source, WordEntry } from "../lib/types.ts";
 import type { ImportResult, ImportRow } from "../lib/csv.ts";
 import type { AnnotationDoc } from "../lib/annotations.ts";
+import type { UpdateState } from "../lib/update.ts";
 
 const api = {
   /** 新增条目，支持内容、答案、补录日期、分类、标签与笔记 */
@@ -146,6 +147,16 @@ const api = {
   /** 保存某份讲义某一页的标注 */
   saveAnnotations: (sourceId: string, page: number, doc: AnnotationDoc): Promise<void> =>
     ipcRenderer.invoke("annotations:save", { sourceId, page, doc }),
+
+  /** 订阅更新下载进度与失败状态，返回取消订阅函数 */
+  onUpdateState: (callback: (state: UpdateState) => void): (() => void) => {
+    const handler = (_event: unknown, state: UpdateState): void => callback(state);
+    ipcRenderer.on("update:state", handler);
+    return () => ipcRenderer.removeListener("update:state", handler);
+  },
+
+  /** 打开 GitHub Releases 下载页 */
+  openUpdatePage: (): void => ipcRenderer.send("update:open-page"),
 
   /** 隐藏当前窗口 */
   hideWindow: (): void => ipcRenderer.send("window:hide"),
