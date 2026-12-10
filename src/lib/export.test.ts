@@ -47,6 +47,6 @@ test("条目导出成 CSV", () => {
 });
 
 test("备份文件名带日期", () => {
-  assert.equal(backupFileName(new Date(2026, 11, 8), "json"), "学！-备份-2026-12-08.json");
+  assert.equal(backupFileName(new Date(2026, 11, 8), "zip"), "学！-备份-2026-12-08.zip");
   assert.equal(backupFileName(new Date(2026, 0, 2), "csv"), "学！-备份-2026-01-02.csv");
 });

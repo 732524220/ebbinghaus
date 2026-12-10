@@ -35,8 +35,8 @@ export function itemsToCsv(items: Item[]): string {
   return lines.join("\r\n");
 }
 
-/** 备份文件名：学！-备份-2026-12-08.json */
-export function backupFileName(date: Date, extension: "json" | "csv"): string {
+/** 备份文件名：学！-备份-2026-12-08.zip */
+export function backupFileName(date: Date, extension: "zip" | "csv"): string {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");

@@ -203,7 +203,16 @@ export function normalizeSpelling(text: string): string {
   return text.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
-/** 默写是否与标准答案一致（忽略大小写与首尾空格） */
-export function isDictationCorrect(expected: string, input: string): boolean {
-  return normalizeSpelling(expected) === normalizeSpelling(input);
+/** 默写是否与标准答案或词库里的英美变体一致（忽略大小写与首尾空格） */
+export function isDictationCorrect(
+  expected: string,
+  input: string,
+  variant?: string,
+): boolean {
+  const value = normalizeSpelling(input);
+  if (value === normalizeSpelling(expected)) {
+    return true;
+  }
+  // 只认词库明确互链的变体，不做 -or/-our 之类的规则猜测
+  return variant ? value === normalizeSpelling(variant) : false;
 }

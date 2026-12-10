@@ -2,6 +2,11 @@
 # 用法：npm run package（后续在 package.json 中接上 electron-builder）
 appId: com.ebbinghaus.app
 productName: 学！
+# 自动更新从 GitHub Releases 读取 latest.yml；只对 NSIS 安装版生效
+publish:
+  provider: github
+  owner: 732524220
+  repo: ebbinghaus
 directories:
   output: release
   buildResources: build

@@ -1,7 +1,7 @@
 {
   "name": "ebbinghaus",
   "productName": "学！",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "按遗忘曲线提醒复习的本地工具",
@@ -12,11 +12,12 @@
     "build": "electron-vite build",
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit",
-    "test": "node --test src/lib/scheduler.test.ts src/lib/store.test.ts src/lib/parse-input.test.ts src/lib/pdf-headings.test.ts src/lib/docx.test.ts src/lib/word-quiz.test.ts src/lib/export.test.ts src/lib/csv.test.ts src/lib/cloze.test.ts src/lib/marks.test.ts src/lib/backup.test.ts src/lib/annotations.test.ts src/main/anki.test.ts src/main/migrate.test.ts",
+    "test": "node --test src/lib/scheduler.test.ts src/lib/store.test.ts src/lib/parse-input.test.ts src/lib/pdf-headings.test.ts src/lib/docx.test.ts src/lib/word-quiz.test.ts src/lib/export.test.ts src/lib/csv.test.ts src/lib/cloze.test.ts src/lib/marks.test.ts src/lib/backup.test.ts src/lib/annotations.test.ts src/lib/archive.test.ts src/main/anki.test.ts src/main/migrate.test.ts",
     "icon": "node scripts/make-icon.mjs",
-    "package": "electron-vite build && electron-builder --win"
+    "package": "electron-vite build && electron-builder --win --publish never"
   },
   "dependencies": {
+    "electron-updater": "^6.8.11",
     "fflate": "^0.8.4",
     "fzstd": "^0.1.1",
     "pdfjs-dist": "^4.10.38",

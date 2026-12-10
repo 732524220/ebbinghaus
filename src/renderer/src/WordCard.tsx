@@ -100,7 +100,7 @@ export function WordCard({
     if (!dictation.trim() || saving) {
       return;
     }
-    if (isDictationCorrect(item.question, dictation)) {
+    if (isDictationCorrect(item.question, dictation, entry.variant?.word)) {
       await finish("remembered");
     } else {
       setDictationWrong(true);
@@ -181,7 +181,10 @@ export function WordCard({
           />
           {dictationWrong ? (
             <div className="quiz-feedback">
-              <p className="error">拼写不对，正确答案：{item.question}</p>
+              <p className="error">
+                拼写不对，正确答案：{item.question}
+                {entry.variant ? `（${entry.variant.label}：${entry.variant.word} 也算对）` : ""}
+              </p>
               {item.note ? (
                 <div className="card-note">
                   <b>笔记</b>

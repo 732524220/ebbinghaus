@@ -151,6 +151,15 @@ test("默写忽略大小写与多余空格", () => {
   assert.ok(!isDictationCorrect("apple", "apples"));
 });
 
+test("默写接受词库里的英美变体", () => {
+  assert.ok(isDictationCorrect("dishonor", "DISHONOUR", "dishonour"));
+  assert.ok(isDictationCorrect("dishonour", "dishonor", "dishonor"));
+  assert.ok(isDictationCorrect("colour", "color", "color"));
+  // 没有词库互链时不能按规则放行，for 不能接受 four
+  assert.ok(!isDictationCorrect("dishonor", "dishonour"));
+  assert.ok(!isDictationCorrect("for", "four"));
+});
+
 test("释义相似度判断", () => {
   assert.ok(meaningsTooSimilar("苹果，苹果树", "苹果"));
   assert.ok(meaningsTooSimilar("放弃", "放弃，抛弃"));

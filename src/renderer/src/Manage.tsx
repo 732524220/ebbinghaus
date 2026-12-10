@@ -170,15 +170,14 @@ export function Manage() {
     }
   }
 
-  async function exportAs(format: "json" | "csv"): Promise<void> {
+  async function exportAs(format: "backup" | "csv"): Promise<void> {
     setError("");
-    setMessage("");
+    setMessage(format === "backup" ? "正在打包，请稍候…" : "");
     try {
       const path = await window.ebbinghaus.exportItems(format);
-      if (path) {
-        setMessage(`已导出到 ${path}`);
-      }
+      setMessage(path ? `已导出到 ${path}` : "");
     } catch (caught) {
+      setMessage("");
       setError(errorText(caught));
     }
   }
@@ -186,20 +185,23 @@ export function Manage() {
   async function restore(): Promise<void> {
     if (
       !window.confirm(
-        "恢复备份会覆盖当前全部条目、分类和讲义记录，且无法撤销。确定继续吗？",
+        "恢复备份会覆盖当前全部条目、分类、讲义、页图与手写标注，且无法撤销。确定继续吗？",
       )
     ) {
       return;
     }
     setError("");
-    setMessage("");
+    setMessage("正在恢复，请稍候…");
     try {
       const result = await window.ebbinghaus.restoreBackup();
       if (result) {
-        setMessage(`已恢复 ${result.items} 条`);
+        setMessage(`已恢复 ${result.items} 条（含讲义与标注）`);
         await refresh();
+      } else {
+        setMessage("");
       }
     } catch (caught) {
+      setMessage("");
       setError(errorText(caught));
     }
   }
@@ -354,8 +356,8 @@ export function Manage() {
         <button className="reveal-button" onClick={() => void downloadTemplate()}>
           下载模板
         </button>
-        <button className="reveal-button" onClick={() => void exportAs("json")}>
-          导出 JSON
+        <button className="reveal-button" onClick={() => void exportAs("backup")}>
+          导出完整备份
         </button>
         <button className="reveal-button" onClick={() => void exportAs("csv")}>
           导出 CSV
@@ -369,8 +371,8 @@ export function Manage() {
       </div>
 
       <p className="panel-hint">
-        JSON 是完整备份；CSV 只含文字内容，不含排期、PDF 与页图。导入支持逗号或 Tab
-        分隔，Anki 可直接导出 CSV/TSV，或直接导入 .apkg 牌组（只取文字、标签和牌组名）。
+        ZIP 完整备份包含条目、讲义原文件、页图与手写标注；CSV 只含文字内容，不含排期与讲义。
+        导入支持逗号或 Tab 分隔，Anki 可直接导出 CSV/TSV，或直接导入 .apkg 牌组（只取文字、标签和牌组名）。
       </p>
 
       {message ? <p className="manage-message">{message}</p> : null}

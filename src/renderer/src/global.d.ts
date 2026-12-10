@@ -31,7 +31,7 @@ export interface EbbinghausApi {
   ): Promise<Item>;
   postponeItem(id: string, days: number): Promise<Item>;
   deleteItem(id: string): Promise<void>;
-  exportItems(format: "json" | "csv"): Promise<string | null>;
+  exportItems(format: "backup" | "csv"): Promise<string | null>;
   restoreBackup(): Promise<{ items: number } | null>;
   pickCsv(): Promise<{ fileName: string; text: string } | null>;
   pickAnki(): Promise<{ fileName: string; result: ImportResult } | null>;

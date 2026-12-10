@@ -46,8 +46,14 @@ import { hasCloze } from "../lib/cloze.ts";
 import { csvTemplate, type ImportRow } from "../lib/csv.ts";
 import { parseAnkiApkg } from "./anki.ts";
 import { migrateUserData } from "./migrate.ts";
+import {
+  checkForUpdatesManually,
+  checkPendingUpdate,
+  startAutoUpdate,
+} from "./updater.ts";
 import { lookupFullDictionary } from "../lib/full-dict.ts";
 import { backupFileName, itemsToCsv } from "../lib/export.ts";
+import { extractArchive, listArchiveEntries, writeArchive } from "../lib/archive.ts";
 
 // ESM 下没有 __dirname，用 import.meta.url 推出当前目录
 const here = dirname(fileURLToPath(import.meta.url));
@@ -113,6 +119,74 @@ async function backupDailyData(): Promise<void> {
   } catch (error) {
     // 备份失败不能影响启动
     console.error("每日备份失败", error);
+  }
+}
+
+/** 恢复完整备份：先解到临时目录并校验，再替换资源目录与 data.json */
+async function restoreArchive(filePath: string): Promise<{ items: number }> {
+  const userData = app.getPath("userData");
+  const temp = join(userData, `.restore-${Date.now()}`);
+  try {
+    const { files } = await extractArchive(filePath, temp);
+    if (!files.includes("data.json")) {
+      throw new Error("备份文件里没有 data.json，不是学！的完整备份");
+    }
+    const data = parseStoreData(await readFile(join(temp, "data.json"), "utf8"));
+    // 覆盖前把当前数据另存一份，恢复错了还能找回来
+    await copyFile(store.path, `${store.path}.backup-${Date.now()}`).catch(() => undefined);
+
+    const stamp = Date.now();
+    const swapped: Array<{ target: string; old: string | null }> = [];
+    try {
+      for (const part of ["media", "sources", "annotations"] as const) {
+        if (!files.some((name) => name.startsWith(`${part}/`))) {
+          continue;
+        }
+        const target = join(userData, part);
+        const old = `${target}.old-${stamp}`;
+        let hadOld = false;
+        try {
+          await rename(target, old);
+          hadOld = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw error;
+          }
+        }
+        try {
+          await rename(join(temp, part), target);
+        } catch (error) {
+          // 新目录没换上去，把旧目录挪回来
+          if (hadOld) {
+            await rename(old, target).catch(() => undefined);
+          }
+          throw error;
+        }
+        swapped.push({ target, old: hadOld ? old : null });
+      }
+    } catch (error) {
+      // 已换上的目录回滚，保持旧资源可用
+      for (const item of swapped.reverse()) {
+        await rm(item.target, { recursive: true, force: true }).catch(() => undefined);
+        if (item.old) {
+          await rename(item.old, item.target).catch(() => undefined);
+        }
+      }
+      throw error;
+    }
+
+    store.replaceAll(data);
+    await store.save();
+    for (const item of swapped) {
+      if (item.old) {
+        await rm(item.old, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+    refreshTray();
+    broadcast("items:changed");
+    return { items: store.list().length };
+  } finally {
+    await rm(temp, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 
@@ -373,6 +447,12 @@ function refreshTray(): void {
         },
       },
       { type: "separator" },
+      {
+        label: `检查更新（v${app.getVersion()}）`,
+        enabled: app.isPackaged,
+        click: () => void checkForUpdatesManually(),
+      },
+      { type: "separator" },
       { label: "退出", click: () => app.quit() },
     ]),
   );
@@ -607,16 +687,19 @@ function registerIpc(): void {
     return result.filePath;
   });
 
-  // 导出：JSON 是完整备份，CSV 只导条目，方便 Excel 查看
-  ipcMain.handle("items:export", async (event, format: "json" | "csv") => {
+  // 导出：完整备份是 zip（数据 + 讲义 + 页图 + 标注），CSV 只导条目
+  ipcMain.handle("items:export", async (event, format: "backup" | "csv") => {
     const win = BrowserWindow.fromWebContents(event.sender);
+    const backup = format === "backup";
     const options = {
-      title: format === "json" ? "导出完整备份" : "导出 CSV",
-      defaultPath: join(app.getPath("documents"), backupFileName(new Date(), format)),
-      filters:
-        format === "json"
-          ? [{ name: "JSON 备份", extensions: ["json"] }]
-          : [{ name: "CSV 表格", extensions: ["csv"] }],
+      title: backup ? "导出完整备份（含讲义与标注）" : "导出 CSV",
+      defaultPath: join(
+        app.getPath("documents"),
+        backupFileName(new Date(), backup ? "zip" : "csv"),
+      ),
+      filters: backup
+        ? [{ name: "学！备份", extensions: ["zip"] }]
+        : [{ name: "CSV 表格", extensions: ["csv"] }],
     };
     const result = win
       ? await dialog.showSaveDialog(win, options)
@@ -624,22 +707,28 @@ function registerIpc(): void {
     if (result.canceled || !result.filePath) {
       return null;
     }
-    if (format === "json") {
-      await writeFile(result.filePath, JSON.stringify(store.snapshot(), null, 2), "utf8");
-    } else {
-      // BOM 让 Excel 正确识别 UTF-8 中文
-      await writeFile(result.filePath, `\uFEFF${itemsToCsv(store.list())}`, "utf8");
+    if (backup) {
+      if (!existsSync(store.path)) {
+        throw new Error("还没有数据可备份");
+      }
+      const target = result.filePath.toLowerCase().endsWith(".zip")
+        ? result.filePath
+        : `${result.filePath}.zip`;
+      await writeArchive(target, await listArchiveEntries(app.getPath("userData")));
+      return target;
     }
+    // BOM 让 Excel 正确识别 UTF-8 中文
+    await writeFile(result.filePath, `\uFEFF${itemsToCsv(store.list())}`, "utf8");
     return result.filePath;
   });
 
-  // 恢复：先校验文件，再备份当前数据，最后整体覆盖
+  // 恢复：zip 是完整备份（数据 + 讲义 + 页图 + 标注）；旧版 JSON 只恢复数据
   ipcMain.handle("items:restore", async (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     const options: OpenDialogOptions = {
       title: "选择备份文件",
       properties: ["openFile"],
-      filters: [{ name: "JSON 备份", extensions: ["json"] }],
+      filters: [{ name: "学！备份", extensions: ["zip", "json"] }],
     };
     const result = win
       ? await dialog.showOpenDialog(win, options)
@@ -647,6 +736,9 @@ function registerIpc(): void {
     const filePath = result.filePaths[0];
     if (result.canceled || !filePath) {
       return null;
+    }
+    if (filePath.toLowerCase().endsWith(".zip")) {
+      return await restoreArchive(filePath);
     }
     const data = parseStoreData(await readFile(filePath, "utf8"));
     // 覆盖前把当前文件另存一份，恢复错了还能找回来
@@ -910,6 +1002,8 @@ if (!app.requestSingleInstanceLock()) {
     await backupDailyData();
     registerIpc();
     createTray();
+    startAutoUpdate();
+    void checkPendingUpdate();
 
     // 快捷键被别的软件占用时注册会失败，此时仍可通过托盘操作
     globalShortcut.register("Control+Alt+N", showQuickAdd);

@@ -49,10 +49,10 @@ const api = {
   deleteItem: (id: string): Promise<void> => ipcRenderer.invoke("items:delete", id),
 
   /** 导出备份，返回保存路径；取消时返回 null */
-  exportItems: (format: "json" | "csv"): Promise<string | null> =>
+  exportItems: (format: "backup" | "csv"): Promise<string | null> =>
     ipcRenderer.invoke("items:export", format),
 
-  /** 从 JSON 备份恢复，返回恢复后的条目数；取消时返回 null */
+  /** 从 zip 完整备份或旧版 JSON 恢复，返回恢复后的条目数；取消时返回 null */
   restoreBackup: (): Promise<{ items: number } | null> => ipcRenderer.invoke("items:restore"),
 
   /** 选择 CSV/TSV 文件，返回文件名与文本；取消时返回 null */
