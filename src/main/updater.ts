@@ -14,6 +14,14 @@ const RELEASES_URL = "https://github.com/732524220/ebbinghaus/releases/latest";
 // 正在下载的版本；空字符串表示当前没有下载任务
 let downloadingVersion = "";
 let lastProgressAt = 0;
+// 本次运行里选了「稍后」的版本，避免定时检查反复弹框
+let dismissedVersion = "";
+// 用户勾选「不再提示此版本」后持久化的版本
+let skippedVersion = "";
+// 托盘手动检查时忽略跳过记录
+let manualCheck = false;
+// 防止定时检查和手动检查同时弹框
+let prompting = false;
 
 /** 安装在重启前记下的目标版本，用于判断下次启动是不是旧版本 */
 interface PendingUpdate {
@@ -49,6 +57,30 @@ async function clearPending(): Promise<void> {
   await rm(pendingPath(), { force: true }).catch(() => undefined);
 }
 
+function preferencePath(): string {
+  return join(app.getPath("userData"), "update-preference.json");
+}
+
+/** 读取被跳过的版本；文件不存在或损坏都当作没有跳过 */
+async function readSkippedVersion(): Promise<string> {
+  try {
+    const value = JSON.parse(await readFile(preferencePath(), "utf8")) as {
+      skippedVersion?: unknown;
+    };
+    return typeof value.skippedVersion === "string" ? value.skippedVersion : "";
+  } catch {
+    return "";
+  }
+}
+
+async function saveSkippedVersion(version: string): Promise<void> {
+  try {
+    await writeFile(preferencePath(), JSON.stringify({ skippedVersion: version }), "utf8");
+  } catch (error) {
+    console.error("记录跳过的版本失败", error);
+  }
+}
+
 /** 启动后延迟检查，避开窗口初始化 */
 const FIRST_CHECK_DELAY = 10_000;
 /** 之后每 6 小时检查一次 */
@@ -75,21 +107,26 @@ export function startAutoUpdate(): void {
   }
   started = true;
 
-  autoUpdater.autoDownload = true;
+  // 先询问再下载，避免不问就下 100MB
+  autoUpdater.autoDownload = false;
   // 用户选「稍后」时，退出应用再安装
   autoUpdater.autoInstallOnAppQuit = true;
   autoUpdater.logger = console;
 
+  void readSkippedVersion().then((version) => {
+    skippedVersion = version;
+  });
+
   autoUpdater.on("update-available", (info) => {
-    downloadingVersion = info.version;
-    lastProgressAt = 0;
-    showUpdateWindow({
-      version: info.version,
-      phase: "downloading",
-      percent: 0,
-      bytesPerSecond: 0,
-      transferred: 0,
-      total: 0,
+    if (prompting) {
+      return;
+    }
+    // 自动检查尊重「稍后」和「不再提示此版本」；手动检查始终弹框
+    if (!manualCheck && (info.version === skippedVersion || info.version === dismissedVersion)) {
+      return;
+    }
+    void promptUpdate(info.version).catch((error) => {
+      console.error("下载更新失败", error);
     });
   });
 
@@ -115,6 +152,10 @@ export function startAutoUpdate(): void {
 
   autoUpdater.on("update-downloaded", (info) => {
     downloadingVersion = "";
+    dismissedVersion = "";
+    // 用户已经更新到这个版本，跳过记录没有意义了
+    skippedVersion = "";
+    void rm(preferencePath(), { force: true }).catch(() => undefined);
     closeUpdateWindow();
     void handleDownloaded(info.version);
   });
@@ -138,6 +179,49 @@ export function startAutoUpdate(): void {
 
   setTimeout(check, FIRST_CHECK_DELAY);
   setInterval(check, CHECK_INTERVAL);
+}
+
+/** 发现新版本先询问用户，同意后才开始下载 */
+async function promptUpdate(version: string): Promise<void> {
+  if (prompting) {
+    return;
+  }
+  prompting = true;
+  try {
+    const result = await dialog.showMessageBox({
+      type: "info",
+      title: "学！有新版本",
+      message: `发现新版本 ${version}（当前 ${app.getVersion()}）。`,
+      detail: "现在下载并安装，还是下次启动再提醒？",
+      buttons: ["立即更新", "稍后"],
+      defaultId: 0,
+      cancelId: 1,
+      checkboxLabel: "不再提示此版本",
+      checkboxChecked: false,
+      noLink: true,
+    });
+    if (result.response !== 0) {
+      dismissedVersion = version;
+      if (result.checkboxChecked) {
+        skippedVersion = version;
+        await saveSkippedVersion(version);
+      }
+      return;
+    }
+    downloadingVersion = version;
+    lastProgressAt = 0;
+    showUpdateWindow({
+      version,
+      phase: "downloading",
+      percent: 0,
+      bytesPerSecond: 0,
+      transferred: 0,
+      total: 0,
+    });
+    await autoUpdater.downloadUpdate();
+  } finally {
+    prompting = false;
+  }
 }
 
 /** 下载完成后先记状态，再询问是否重启；退出时自动安装也能被兜底检测到 */
@@ -221,6 +305,7 @@ export async function checkForUpdatesManually(): Promise<void> {
     return;
   }
   try {
+    manualCheck = true;
     const result = await autoUpdater.checkForUpdates();
     if (!result || result.updateInfo.version === app.getVersion()) {
       await dialog.showMessageBox({
@@ -234,5 +319,7 @@ export async function checkForUpdatesManually(): Promise<void> {
       message: "检查更新失败，请稍后再试。",
       detail: error instanceof Error ? error.message : String(error),
     });
+  } finally {
+    manualCheck = false;
   }
 }
