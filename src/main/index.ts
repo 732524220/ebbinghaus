@@ -55,6 +55,14 @@ import {
 import { lookupFullDictionary } from "../lib/full-dict.ts";
 import { backupFileName, itemsToCsv } from "../lib/export.ts";
 import { extractArchive, listArchiveEntries, writeArchive } from "../lib/archive.ts";
+import {
+  cancelAi,
+  generateAiQuestions,
+  getAiConfig,
+  saveAiConfig,
+  testAiConnection,
+} from "./ai.ts";
+import type { AiConfigInput, AiGenerateInput } from "../lib/ai.ts";
 
 // ESM 下没有 __dirname，用 import.meta.url 推出当前目录
 const here = dirname(fileURLToPath(import.meta.url));
@@ -65,12 +73,13 @@ let reviewWindow: BrowserWindow | null = null;
 let practiceWindow: BrowserWindow | null = null;
 let importWindow: BrowserWindow | null = null;
 let manageWindow: BrowserWindow | null = null;
+let settingsWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 
 /** 开发时加载 Vite 开发服务器，打包后加载本地文件 */
 function loadPage(
   win: BrowserWindow,
-  page: "quick-add" | "review" | "practice" | "import" | "manage",
+  page: "quick-add" | "review" | "practice" | "import" | "manage" | "settings",
 ): void {
   const devUrl = process.env.ELECTRON_RENDERER_URL;
   if (devUrl) {
@@ -355,6 +364,33 @@ function showManage(): void {
   manageWindow.webContents.send("window:reset");
 }
 
+/** AI 设置窗：Base URL、模型、密钥都由主进程保管 */
+function showSettings(): void {
+  if (!settingsWindow || settingsWindow.isDestroyed()) {
+    settingsWindow = new BrowserWindow({
+      width: 560,
+      height: 560,
+      minWidth: 460,
+      minHeight: 460,
+      show: false,
+      frame: false,
+      webPreferences: {
+        preload: join(here, "../preload/index.mjs"),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false,
+      },
+    });
+    settingsWindow.setMenuBarVisibility(false);
+    loadPage(settingsWindow, "settings");
+    settingsWindow.on("closed", () => {
+      settingsWindow = null;
+    });
+  }
+  settingsWindow.show();
+  settingsWindow.focus();
+}
+
 /** userData 下的页图目录 */
 function mediaDir(): string {
   return join(app.getPath("userData"), "media");
@@ -435,6 +471,7 @@ function refreshTray(): void {
       { label: `打开复习${count > 0 ? `（${count}）` : ""}    Ctrl+Alt+R`, click: showReview },
       { label: "导入讲义    Ctrl+Alt+I", click: showImport },
       { label: "管理条目    Ctrl+Alt+M", click: showManage },
+      { label: "AI 设置", click: showSettings },
       { type: "separator" },
       {
         label: "开机自启",
@@ -985,6 +1022,16 @@ function registerIpc(): void {
   ipcMain.on("window:open-practice", () => showPractice());
   ipcMain.on("window:open-import", () => showImport());
   ipcMain.on("window:open-manage", () => showManage());
+  ipcMain.on("ai:open-settings", () => showSettings());
+
+  // ---- AI 出题 ----
+  ipcMain.handle("ai:config-get", () => getAiConfig());
+  ipcMain.handle("ai:config-save", (_event, input: AiConfigInput) => saveAiConfig(input));
+  ipcMain.handle("ai:test", (_event, input: AiConfigInput) => testAiConnection(input));
+  ipcMain.handle("ai:generate", (_event, input: AiGenerateInput) =>
+    generateAiQuestions(input),
+  );
+  ipcMain.on("ai:cancel", () => cancelAi());
 
   // 打开数据目录，方便手动整体备份 PDF 与页图
   ipcMain.on("app:open-data-dir", () => {

@@ -11,7 +11,8 @@ import {
 import { extractLines, openPdf, renderPageJpeg, type PdfHandle } from "./pdf.ts";
 import { parseDocxFile } from "./docx.ts";
 import { PageAnnotator } from "./PageAnnotator";
-import { todayKey } from "../../lib/scheduler.ts";
+import { DEFAULT_CATEGORY, todayKey } from "../../lib/scheduler.ts";
+import type { AiQuestion } from "../../lib/ai.ts";
 
 /** 界面上可编辑的标题 */
 interface DraftHeading {
@@ -58,6 +59,14 @@ export function ImportPdf() {
     pageCount: number;
     kind: "pdf" | "docx";
   } | null>(null);
+
+  // AI 出题：弹窗、生成状态和预览列表
+  const [aiOpen, setAiOpen] = useState(false);
+  const [aiCount, setAiCount] = useState(10);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiError, setAiError] = useState("");
+  const [aiQuestions, setAiQuestions] = useState<AiQuestion[] | null>(null);
+  const [aiChecked, setAiChecked] = useState<Set<number>>(new Set());
 
   const docRef = useRef<PdfHandle | null>(null);
   // 防止快速切换讲义时旧解析结果覆盖新结果
@@ -551,6 +560,117 @@ export function ImportPdf() {
     }
   }
 
+  /** 把选中标题的正文汇总成出题素材 */
+  function selectedMaterial(): { title: string; content: string; category: string } | null {
+    const chosen = orderedDrafts.filter((draft) => selected.has(draft.id));
+    if (chosen.length === 0) {
+      return null;
+    }
+    const title = chosen
+      .map((draft) => draft.title)
+      .join(" / ")
+      .slice(0, 200);
+    const content = chosen
+      .map((draft) => `${draft.title}\n${unitByDraft.get(draft.id)?.content ?? draft.content}`)
+      .join("\n\n");
+    let category = DEFAULT_CATEGORY;
+    const firstIndex = orderedDrafts.findIndex((draft) => draft.id === chosen[0].id);
+    for (let index = firstIndex; index >= 0; index -= 1) {
+      if (orderedDrafts[index].level === 1) {
+        category = orderedDrafts[index].title;
+        break;
+      }
+    }
+    return { title, content, category };
+  }
+
+  async function generateAi(): Promise<void> {
+    if (aiBusy) {
+      return;
+    }
+    const material = selectedMaterial();
+    if (!material) {
+      setAiError("先在左侧勾选要出题的标题");
+      return;
+    }
+    if (!material.content.trim()) {
+      setAiError("选中的标题没有正文，无法出题");
+      return;
+    }
+    setAiBusy(true);
+    setAiError("");
+    setAiQuestions(null);
+    try {
+      const questions = await window.ebbinghaus.generateAiQuestions({
+        kind: "headings",
+        title: material.title,
+        content: material.content,
+        count: aiCount,
+      });
+      setAiQuestions(questions);
+      setAiChecked(new Set(questions.map((_question, index) => index)));
+    } catch (cause) {
+      setAiError(cause instanceof Error ? cause.message : "AI 出题失败");
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  function closeAi(): void {
+    window.ebbinghaus.cancelAi();
+    setAiOpen(false);
+    setAiBusy(false);
+    setAiQuestions(null);
+    setAiChecked(new Set());
+    setAiError("");
+  }
+
+  function updateAiQuestion(index: number, patch: Partial<AiQuestion>): void {
+    setAiQuestions((list) =>
+      list ? list.map((question, current) => (current === index ? { ...question, ...patch } : question)) : null,
+    );
+  }
+
+  function toggleAi(index: number, checked: boolean): void {
+    setAiChecked((current) => {
+      const next = new Set(current);
+      if (checked) {
+        next.add(index);
+      } else {
+        next.delete(index);
+      }
+      return next;
+    });
+  }
+
+  async function importAi(): Promise<void> {
+    if (!aiQuestions || aiChecked.size === 0) {
+      return;
+    }
+    const material = selectedMaterial();
+    const rows = aiQuestions
+      .filter((_question, index) => aiChecked.has(index))
+      .map((question) => ({
+        type: "text" as const,
+        question: question.question.trim(),
+        answer: question.answer.trim(),
+        category: material?.category ?? DEFAULT_CATEGORY,
+        tags: ["AI"],
+        note: question.source ? `AI 出题 · 依据：${question.source}` : "AI 出题",
+      }))
+      .filter((row) => row.question && row.answer);
+    if (rows.length === 0) {
+      return;
+    }
+    try {
+      const result = await window.ebbinghaus.importItems(rows);
+      setStatus(`AI 题目已加入 ${result.added} 条，跳过重复 ${result.skipped} 条`);
+      closeAi();
+    } catch (cause) {
+      setAiError(cause instanceof Error ? cause.message : "加入复习失败");
+    }
+  }
+
   async function removeSource(): Promise<void> {
     if (!activeId || busy) {
       return;
@@ -655,15 +775,28 @@ export function ImportPdf() {
 
               <div className="outline-list">
                 {groups.map((group, groupIndex) => {
-                  const contentLength = group.items.reduce((sum, item) => {
+                  // 章行显示整章字数：自己的引言 + 所有小标题
+                  const ownLength = group.chapter
+                    ? (() => {
+                        const unit = unitByDraft.get(group.chapter.id);
+                        return lines.length > 0 && unit ? unit.content.length : group.chapter.content.length;
+                      })()
+                    : 0;
+                  const childrenLength = group.items.reduce((sum, item) => {
                     const unit = unitByDraft.get(item.id);
                     return (
                       sum + (lines.length > 0 && unit ? unit.content.length : item.content.length)
                     );
                   }, 0);
-                  const allSelected =
-                    group.items.length > 0 && group.items.every((item) => selected.has(item.id));
-                  const someSelected = group.items.some((item) => selected.has(item.id));
+                  const contentLength = ownLength + childrenLength;
+                  const hasChildren = group.items.length > 0;
+                  // 没有小标题的章（讲义里「第一章/第一节/一、」都算大标题）自身就是可勾选的单元
+                  const allSelected = hasChildren
+                    ? group.items.every((item) => selected.has(item.id))
+                    : group.chapter !== null && selected.has(group.chapter.id);
+                  const someSelected = hasChildren
+                    ? group.items.some((item) => selected.has(item.id))
+                    : allSelected;
 
                   return (
                     <section className="chapter-block" key={group.chapter?.id ?? `g-${groupIndex}`}>
@@ -678,10 +811,18 @@ export function ImportPdf() {
                               }
                             }}
                             onChange={(event) =>
-                              toggleChapter(group.items, event.target.checked)
+                              hasChildren
+                                ? toggleChapter(group.items, event.target.checked)
+                                : toggleSelected(group.chapter!.id, event.target.checked)
                             }
-                            disabled={group.items.length === 0}
-                            title="全选本章"
+                            disabled={contentLength === 0}
+                            title={
+                              hasChildren
+                                ? "全选本章"
+                                : contentLength === 0
+                                  ? "这一行没有可用的正文"
+                                  : "勾选这一节的正文"
+                            }
                           />
                           <button
                             className="level-button"
@@ -810,6 +951,17 @@ export function ImportPdf() {
                   />
                 </label>
                 <button
+                  className="reveal-button no-drag"
+                  onClick={() => {
+                    setAiOpen(true);
+                    setAiQuestions(null);
+                    setAiError("");
+                  }}
+                  disabled={busy || unsaved || !activeId || selected.size === 0}
+                >
+                  AI 出题
+                </button>
+                <button
                   className="primary-button"
                   onClick={() => void addToReview()}
                   disabled={busy || unsaved || !activeId || selected.size === 0}
@@ -893,6 +1045,120 @@ export function ImportPdf() {
           </aside>
         )}
       </div>
+
+      {aiOpen ? (
+        <div className="modal-backdrop no-drag">
+          <div className="modal ai-modal">
+            <header className="modal-head">
+              <h2>AI 出题</h2>
+              <button
+                className="icon-button"
+                aria-label="关闭并丢弃未加入的题目"
+                title="关闭并丢弃未加入的题目"
+                onClick={closeAi}
+              >
+                ×
+              </button>
+            </header>
+
+            {aiQuestions ? (
+              <>
+                <p className="panel-hint">
+                  共 {aiQuestions.length} 道。这些题目还没有保存：关闭窗口或重新生成会直接丢弃，
+                  只有点「加入复习」才会写入。
+                </p>
+                <div className="ai-question-list">
+                  {aiQuestions.map((question, index) => (
+                    <div className="ai-question" key={index}>
+                      <label className="ai-question-check">
+                        <input
+                          type="checkbox"
+                          checked={aiChecked.has(index)}
+                          onChange={(event) => toggleAi(index, event.target.checked)}
+                        />
+                        <span>第 {index + 1} 题</span>
+                      </label>
+                      <input
+                        className="text-input"
+                        value={question.question}
+                        onChange={(event) =>
+                          updateAiQuestion(index, { question: event.target.value })
+                        }
+                      />
+                      <textarea
+                        className="note-input ai-answer-input"
+                        value={question.answer}
+                        onChange={(event) =>
+                          updateAiQuestion(index, { answer: event.target.value })
+                        }
+                      />
+                      {question.source ? (
+                        <small className="ai-source">依据：{question.source}</small>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+                {aiError ? <p className="error-text">{aiError}</p> : null}
+                <footer className="modal-actions">
+                  <button className="link-button" onClick={() => setAiQuestions(null)}>
+                    重新生成
+                  </button>
+                  <button
+                    className="primary-button"
+                    onClick={() => void importAi()}
+                    disabled={aiChecked.size === 0}
+                  >
+                    加入复习（{aiChecked.size}）
+                  </button>
+                </footer>
+              </>
+            ) : (
+              <>
+                <p className="panel-hint">
+                  选中标题的正文会发送给已配置的模型，只生成问答题。生成结果仅用于预览，
+                  不会自动保存；没有配置时先点「AI 设置」。
+                </p>
+                <label className="form-field">
+                  <span>题量</span>
+                  <select
+                    className="text-input"
+                    value={aiCount}
+                    onChange={(event) => setAiCount(Number(event.target.value))}
+                  >
+                    <option value={5}>5 道</option>
+                    <option value={10}>10 道</option>
+                    <option value={15}>15 道</option>
+                  </select>
+                </label>
+                {aiError ? <p className="error-text">{aiError}</p> : null}
+                {aiBusy ? <p className="panel-hint">正在请求模型，请稍候…</p> : null}
+                <footer className="modal-actions">
+                  <button
+                    className="link-button"
+                    onClick={() => window.ebbinghaus.openSettings()}
+                  >
+                    AI 设置
+                  </button>
+                  <button
+                    className="link-button"
+                    onClick={() => window.ebbinghaus.cancelAi()}
+                    disabled={!aiBusy}
+                  >
+                    取消
+                  </button>
+                  <button
+                    className="primary-button"
+                    onClick={() => void generateAi()}
+                    disabled={aiBusy}
+                  >
+                    {aiBusy ? "生成中…" : "开始生成"}
+                  </button>
+                </footer>
+              </>
+            )}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

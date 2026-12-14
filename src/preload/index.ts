@@ -4,6 +4,13 @@ import type { Grade, Heading, HeadingDraft, Item, Source, WordEntry } from "../l
 import type { ImportResult, ImportRow } from "../lib/csv.ts";
 import type { AnnotationDoc } from "../lib/annotations.ts";
 import type { UpdateState } from "../lib/update.ts";
+import type {
+  AiConfigInput,
+  AiConfigView,
+  AiGenerateInput,
+  AiQuestion,
+  AiTestResult,
+} from "../lib/ai.ts";
 
 const api = {
   /** 新增条目，支持内容、答案、补录日期、分类、标签与笔记 */
@@ -157,6 +164,29 @@ const api = {
 
   /** 打开 GitHub Releases 下载页 */
   openUpdatePage: (): void => ipcRenderer.send("update:open-page"),
+
+  // ---- AI 出题 ----
+
+  /** 读取当前 AI 配置；只返回是否已保存密钥，不返回密钥本身 */
+  getAiConfig: (): Promise<AiConfigView> => ipcRenderer.invoke("ai:config-get"),
+
+  /** 保存 AI 配置；apiKey 留空表示沿用旧密钥 */
+  saveAiConfig: (input: AiConfigInput): Promise<AiConfigView> =>
+    ipcRenderer.invoke("ai:config-save", input),
+
+  /** 用当前表单测试连接，不写配置 */
+  testAiConnection: (input: AiConfigInput): Promise<AiTestResult> =>
+    ipcRenderer.invoke("ai:test", input),
+
+  /** 生成题目；headings 批量或 item 单题 */
+  generateAiQuestions: (input: AiGenerateInput): Promise<AiQuestion[]> =>
+    ipcRenderer.invoke("ai:generate", input),
+
+  /** 取消正在进行的生成 */
+  cancelAi: (): void => ipcRenderer.send("ai:cancel"),
+
+  /** 打开 AI 设置窗口 */
+  openSettings: (): void => ipcRenderer.send("ai:open-settings"),
 
   /** 隐藏当前窗口 */
   hideWindow: (): void => ipcRenderer.send("window:hide"),

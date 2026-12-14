@@ -3,6 +3,13 @@ import type { Grade, Heading, HeadingDraft, Item, Source, WordEntry } from "../.
 import type { ImportResult, ImportRow } from "../../lib/csv.ts";
 import type { AnnotationDoc } from "../../lib/annotations.ts";
 import type { UpdateState } from "../../lib/update.ts";
+import type {
+  AiConfigInput,
+  AiConfigView,
+  AiGenerateInput,
+  AiQuestion,
+  AiTestResult,
+} from "../../lib/ai.ts";
 
 export interface EbbinghausApi {
   addItem(input: {
@@ -78,6 +85,12 @@ export interface EbbinghausApi {
   onReset(callback: () => void): () => void;
   onUpdateState(callback: (state: UpdateState) => void): () => void;
   openUpdatePage(): void;
+  getAiConfig(): Promise<AiConfigView>;
+  saveAiConfig(input: AiConfigInput): Promise<AiConfigView>;
+  testAiConnection(input: AiConfigInput): Promise<AiTestResult>;
+  generateAiQuestions(input: AiGenerateInput): Promise<AiQuestion[]>;
+  cancelAi(): void;
+  openSettings(): void;
 }
 
 declare global {

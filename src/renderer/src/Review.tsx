@@ -3,6 +3,7 @@
 // 复习按队列逐条推进，一次只渲染当前卡片，避免几十张卡同时挂载。
 import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import type { Grade, Item } from "../../lib/types.ts";
+import type { AiQuestion } from "../../lib/ai.ts";
 import { isOverdue, type UpcomingDay } from "../../lib/scheduler.ts";
 import { parseCloze } from "../../lib/cloze.ts";
 import { renderedToSourceOffset } from "../../lib/marks.ts";
@@ -123,6 +124,12 @@ export function Review() {
   const [noteDraft, setNoteDraft] = useState<string | null>(null);
   // 页图是否处于标注编辑状态；默认只读，点「标注」才进入
   const [annotating, setAnnotating] = useState(false);
+  // AI 变体题：只做即时练习，不揭晓时不写任何数据
+  const [aiQuestion, setAiQuestion] = useState<AiQuestion | null>(null);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiRevealed, setAiRevealed] = useState(false);
+  const [aiError, setAiError] = useState("");
+  const [aiNotice, setAiNotice] = useState("");
   const noteRef = useRef<HTMLTextAreaElement | null>(null);
   // 评分提交锁，防止键盘连按重复写记录
   const gradingRef = useRef(false);
@@ -256,6 +263,55 @@ export function Review() {
     setNoteDraft(null);
     setRevealed({});
     setPageImages({});
+  }
+
+  /** 基于当前卡片让模型换一个问法，只做即时练习 */
+  async function generateVariant(): Promise<void> {
+    if (!current || aiBusy) {
+      return;
+    }
+    setAiBusy(true);
+    setAiError("");
+    setAiNotice("");
+    setAiQuestion(null);
+    setAiRevealed(false);
+    try {
+      const questions = await window.ebbinghaus.generateAiQuestions({
+        kind: "item",
+        title: current.question,
+        content: current.answer,
+        note: current.note,
+        count: 1,
+      });
+      setAiQuestion(questions[0] ?? null);
+    } catch (cause) {
+      setAiError(cause instanceof Error ? cause.message : "生成失败");
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  /** 把变体题加入复习，打 AI 标签，按新条目明天到期 */
+  async function addVariant(): Promise<void> {
+    if (!current || !aiQuestion) {
+      return;
+    }
+    try {
+      const result = await window.ebbinghaus.importItems([
+        {
+          type: "text",
+          question: aiQuestion.question,
+          answer: aiQuestion.answer,
+          category: current.category,
+          tags: [...(current.tags ?? []), "AI"],
+          note: aiQuestion.source ? `AI 出题 · 依据：${aiQuestion.source}` : "AI 出题",
+        },
+      ]);
+      setAiNotice(result.added > 0 ? "已加入复习，明天到期" : "这道题已经在库里了");
+      setAiQuestion(null);
+    } catch (cause) {
+      setAiError(cause instanceof Error ? cause.message : "加入复习失败");
+    }
   }
 
   async function grade(item: Item, value: Grade): Promise<void> {
@@ -422,6 +478,10 @@ export function Review() {
   // 换到下一张卡时退出标注，避免把上一页的编辑状态带过去
   useEffect(() => {
     setAnnotating(false);
+    setAiQuestion(null);
+    setAiRevealed(false);
+    setAiError("");
+    setAiNotice("");
   }, [current?.id]);
 
   // 普通知识卡的键盘操作：空格 / Enter 揭晓，1 / 2 / 3 评价（单词卡自己处理按键）
@@ -735,6 +795,63 @@ export function Review() {
                     显示答案
                   </button>
                 )
+              ) : null}
+
+              {revealed[current.id] ? (
+                <div className="ai-variant">
+                  {aiQuestion ? (
+                    <>
+                      <p className="ai-variant-question">{aiQuestion.question}</p>
+                      {aiRevealed ? (
+                        <p className="answer">{aiQuestion.answer}</p>
+                      ) : (
+                        <button
+                          className="reveal-button no-drag"
+                          onClick={() => setAiRevealed(true)}
+                        >
+                          显示答案
+                        </button>
+                      )}
+                      {aiRevealed && aiQuestion.source ? (
+                        <p className="meta">依据：{aiQuestion.source}</p>
+                      ) : null}
+                      <p className="panel-hint">
+                        这只是临时练习，不会自动保存；关闭或评分当前卡后就会丢弃。
+                      </p>
+                      <div className="format-toolbar">
+                        <button className="link-button no-drag" onClick={() => void addVariant()}>
+                          加入复习
+                        </button>
+                        <button
+                          className="link-button no-drag"
+                          onClick={() => setAiQuestion(null)}
+                        >
+                          关闭（丢弃）
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <button
+                      className="reveal-button no-drag"
+                      onClick={() => void generateVariant()}
+                      disabled={aiBusy}
+                    >
+                      {aiBusy ? "AI 生成中…" : "再来一题"}
+                    </button>
+                  )}
+                  {aiError ? (
+                    <p className="error-text">
+                      {aiError}
+                      <button
+                        className="link-button"
+                        onClick={() => window.ebbinghaus.openSettings()}
+                      >
+                        打开 AI 设置
+                      </button>
+                    </p>
+                  ) : null}
+                  {aiNotice ? <p className="panel-hint">{aiNotice}</p> : null}
+                </div>
               ) : null}
 
               {noteDraft !== null ? (
