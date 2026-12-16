@@ -12,7 +12,8 @@ import { extractLines, openPdf, renderPageJpeg, type PdfHandle } from "./pdf.ts"
 import { parseDocxFile } from "./docx.ts";
 import { PageAnnotator } from "./PageAnnotator";
 import { DEFAULT_CATEGORY, todayKey } from "../../lib/scheduler.ts";
-import type { AiQuestion } from "../../lib/ai.ts";
+import { planChunks, type AiQuestion, type AiQuestionType } from "../../lib/ai.ts";
+import { leadSentence, splitCards } from "../../lib/split.ts";
 
 /** 界面上可编辑的标题 */
 interface DraftHeading {
@@ -62,8 +63,10 @@ export function ImportPdf() {
 
   // AI 出题：弹窗、生成状态和预览列表
   const [aiOpen, setAiOpen] = useState(false);
+  const [aiType, setAiType] = useState<AiQuestionType | "split">("cloze");
   const [aiCount, setAiCount] = useState(10);
   const [aiBusy, setAiBusy] = useState(false);
+  const [aiProgress, setAiProgress] = useState<{ done: number; total: number } | null>(null);
   const [aiError, setAiError] = useState("");
   const [aiQuestions, setAiQuestions] = useState<AiQuestion[] | null>(null);
   const [aiChecked, setAiChecked] = useState<Set<number>>(new Set());
@@ -352,6 +355,37 @@ export function ImportPdf() {
     return map;
   }, [orderedDrafts, units]);
 
+  // 选中内容的切块计划：超过单次上限自动分块扫描
+  const aiPlan = useMemo(() => {
+    const parts = orderedDrafts
+      .filter((draft) => selected.has(draft.id))
+      .map((draft) => ({
+        title: draft.title,
+        content: (unitByDraft.get(draft.id)?.content ?? draft.content).trim(),
+      }))
+      .filter((part) => part.content);
+    return {
+      parts,
+      chunks: planChunks(parts),
+      chars: parts.reduce((sum, part) => sum + part.content.length, 0),
+      splitCount: parts.reduce((sum, part) => sum + splitCards(part.content).length, 0),
+    };
+  }, [orderedDrafts, selected, unitByDraft]);
+
+  useEffect(
+    () => window.ebbinghaus.onAiProgress((progress) => setAiProgress(progress)),
+    [],
+  );
+
+  // 分块提示：只有选中内容超过单次上限时才出现
+  const aiChunkHint =
+    aiPlan.chunks.length > 1 ? (
+      <p className="panel-hint">
+        选中正文约 {aiPlan.chars} 字，超过单次上限，将分 {aiPlan.chunks.length} 段依次扫描，
+        每段单独出题后合并去重。段数越多越慢，中途可以取消。
+      </p>
+    ) : null;
+
   // 每个标题按层级归到所属大标题下
   const groups = useMemo(() => {
     const result: Array<{ chapter: DraftHeading | null; items: DraftHeading[] }> = [];
@@ -597,16 +631,50 @@ export function ImportPdf() {
       setAiError("选中的标题没有正文，无法出题");
       return;
     }
+    // 分段是本地切分，不调模型：把长正文拆成多张小卡，题面用首句
+    if (aiType === "split") {
+      const cards: AiQuestion[] = aiPlan.parts.flatMap((part) =>
+        splitCards(part.content).map((card) => ({
+          question: leadSentence(card),
+          answer: card,
+          source: part.title,
+        })),
+      );
+      if (cards.length === 0) {
+        setAiError("选中的标题没有可拆分的正文");
+        return;
+      }
+      setAiError("");
+      setAiQuestions(cards);
+      setAiChecked(new Set(cards.map((_card, index) => index)));
+      return;
+    }
     setAiBusy(true);
     setAiError("");
     setAiQuestions(null);
+    setAiProgress(null);
     try {
-      const questions = await window.ebbinghaus.generateAiQuestions({
-        kind: "headings",
-        title: material.title,
-        content: material.content,
-        count: aiCount,
-      });
+      // 选中内容超过单次上限就自动分块扫描，否则走单次请求
+      const chunks = aiPlan.chunks;
+      const questions = await window.ebbinghaus.generateAiQuestions(
+        chunks.length > 1
+          ? { kind: "scan", type: aiType, title: "", content: "", count: aiCount, chunks }
+          : {
+              kind: "headings",
+              type: aiType,
+              title: material.title,
+              content: material.content,
+              count: aiCount,
+            },
+      );
+      if (questions.length === 0) {
+        setAiError(
+          aiType === "cloze"
+            ? "这段正文里没找到能挖空的完整句子，换一段再试"
+            : "这段正文里没找到可出题的知识点（可能只是教学要求或目录），换一段再试",
+        );
+        return;
+      }
       setAiQuestions(questions);
       setAiChecked(new Set(questions.map((_question, index) => index)));
     } catch (cause) {
@@ -651,14 +719,22 @@ export function ImportPdf() {
     const rows = aiQuestions
       .filter((_question, index) => aiChecked.has(index))
       .map((question) => ({
-        type: "text" as const,
+        // 挖空题靠题干里的 {{c1::}} 生效，答案本身可以为空
+        type: (aiType === "cloze" ? "cloze" : "text") as "cloze" | "text",
         question: question.question.trim(),
-        answer: question.answer.trim(),
+        answer: aiType === "cloze" ? "" : question.answer.trim(),
         category: material?.category ?? DEFAULT_CATEGORY,
-        tags: ["AI"],
-        note: question.source ? `AI 出题 · 依据：${question.source}` : "AI 出题",
+        tags: aiType === "long" ? ["AI", "大题"] : aiType === "split" ? ["分段"] : ["AI"],
+        note:
+          aiType === "long"
+            ? "AI 生成 · 请核对答案再背"
+            : aiType === "split"
+              ? `由讲义正文分段生成 · 出自「${question.source ?? ""}」`
+              : question.source
+                ? `AI 出题 · 依据：${question.source}`
+                : "AI 出题",
       }))
-      .filter((row) => row.question && row.answer);
+      .filter((row) => row.question && (row.type === "cloze" || row.answer));
     if (rows.length === 0) {
       return;
     }
@@ -938,7 +1014,7 @@ export function ImportPdf() {
               <footer className="import-footer">
                 <span className="panel-hint">
                   已选 {selected.size} 个标题
-                  {unsaved ? " · 先保存结构" : ""}
+                  {unsaved ? " · 加入复习前先保存结构（AI 出题不受影响）" : ""}
                 </span>
                 <label className="date-field">
                   <span>学习日期</span>
@@ -957,7 +1033,9 @@ export function ImportPdf() {
                     setAiQuestions(null);
                     setAiError("");
                   }}
-                  disabled={busy || unsaved || !activeId || selected.size === 0}
+                  // 出题只读内存里的正文，不写库，所以不要求先保存标题结构
+                  disabled={busy || selected.size === 0}
+                  title={unsaved ? "出题不会写入数据，不需要先保存结构" : ""}
                 >
                   AI 出题
                 </button>
@@ -1066,6 +1144,7 @@ export function ImportPdf() {
                 <p className="panel-hint">
                   共 {aiQuestions.length} 道。这些题目还没有保存：关闭窗口或重新生成会直接丢弃，
                   只有点「加入复习」才会写入。
+                  {aiType === "cloze" ? "挖空题看题干即可，{{c1::}} 里的内容就是复习时要补的空。" : ""}
                 </p>
                 <div className="ai-question-list">
                   {aiQuestions.map((question, index) => (
@@ -1115,30 +1194,64 @@ export function ImportPdf() {
             ) : (
               <>
                 <p className="panel-hint">
-                  选中标题的正文会发送给已配置的模型，只生成问答题。生成结果仅用于预览，
-                  不会自动保存；没有配置时先点「AI 设置」。
+                  {aiType === "split"
+                    ? "分段在本地切分，不联网、不调模型：按句子把长正文拆成每张不超过 400 字的小卡，题面用首句。"
+                    : "选中标题的正文会发送给已配置的模型，只生成所选题型。生成结果仅用于预览，不会自动保存；没有配置时先点「AI 设置」。"}
                 </p>
                 <label className="form-field">
-                  <span>题量</span>
+                  <span>题型</span>
                   <select
                     className="text-input"
-                    value={aiCount}
-                    onChange={(event) => setAiCount(Number(event.target.value))}
+                    value={aiType}
+                    onChange={(event) =>
+                      setAiType(event.target.value as AiQuestionType | "split")
+                    }
                   >
-                    <option value={5}>5 道</option>
-                    <option value={10}>10 道</option>
-                    <option value={15}>15 道</option>
+                    <option value="split">分段（本地切分，不调模型）</option>
+                    <option value="cloze">挖空（背定义、公式）</option>
+                    <option value="qa">问答（背概念）</option>
+                    <option value="long">大题（计算、证明）</option>
                   </select>
                 </label>
+                {aiType === "split" ? (
+                  <p className="panel-hint">
+                    {aiPlan.parts.length} 个标题的正文约 {aiPlan.chars} 字，
+                    预计拆成 {aiPlan.splitCount} 张卡。
+                  </p>
+                ) : (
+                  <>
+                    <label className="form-field">
+                      <span>题量</span>
+                      <select
+                        className="text-input"
+                        value={aiCount}
+                        onChange={(event) => setAiCount(Number(event.target.value))}
+                      >
+                        <option value={5}>5 道</option>
+                        <option value={10}>10 道</option>
+                        <option value={15}>15 道</option>
+                      </select>
+                    </label>
+                    {aiChunkHint}
+                  </>
+                )}
                 {aiError ? <p className="error-text">{aiError}</p> : null}
-                {aiBusy ? <p className="panel-hint">正在请求模型，请稍候…</p> : null}
+                {aiBusy ? (
+                  <p className="panel-hint">
+                    {aiProgress
+                      ? `正在逐段扫描：${aiProgress.done}/${aiProgress.total} 段…`
+                      : "正在请求模型，请稍候…"}
+                  </p>
+                ) : null}
                 <footer className="modal-actions">
-                  <button
-                    className="link-button"
-                    onClick={() => window.ebbinghaus.openSettings()}
-                  >
-                    AI 设置
-                  </button>
+                  {aiType === "split" ? null : (
+                    <button
+                      className="link-button"
+                      onClick={() => window.ebbinghaus.openSettings()}
+                    >
+                      AI 设置
+                    </button>
+                  )}
                   <button
                     className="link-button"
                     onClick={() => window.ebbinghaus.cancelAi()}
@@ -1151,7 +1264,13 @@ export function ImportPdf() {
                     onClick={() => void generateAi()}
                     disabled={aiBusy}
                   >
-                    {aiBusy ? "生成中…" : "开始生成"}
+                    {aiType === "split"
+                      ? "生成分段预览"
+                      : aiBusy
+                        ? aiProgress
+                          ? `扫描中 ${aiProgress.done}/${aiProgress.total}`
+                          : "生成中…"
+                        : "开始生成"}
                   </button>
                 </footer>
               </>

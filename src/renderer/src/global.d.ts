@@ -90,6 +90,7 @@ export interface EbbinghausApi {
   testAiConnection(input: AiConfigInput): Promise<AiTestResult>;
   generateAiQuestions(input: AiGenerateInput): Promise<AiQuestion[]>;
   cancelAi(): void;
+  onAiProgress(callback: (progress: { done: number; total: number }) => void): () => void;
   openSettings(): void;
 }
 

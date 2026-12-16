@@ -185,6 +185,14 @@ const api = {
   /** 取消正在进行的生成 */
   cancelAi: (): void => ipcRenderer.send("ai:cancel"),
 
+  /** 分块扫描进度 */
+  onAiProgress: (callback: (progress: { done: number; total: number }) => void): (() => void) => {
+    const handler = (_event: unknown, progress: { done: number; total: number }): void =>
+      callback(progress);
+    ipcRenderer.on("ai:progress", handler);
+    return () => ipcRenderer.removeListener("ai:progress", handler);
+  },
+
   /** 打开 AI 设置窗口 */
   openSettings: (): void => ipcRenderer.send("ai:open-settings"),
 

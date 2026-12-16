@@ -283,6 +283,10 @@ export function Review() {
         note: current.note,
         count: 1,
       });
+      if (questions.length === 0) {
+        setAiNotice("这张卡里没有可换的知识点，暂时出不了新题");
+        return;
+      }
       setAiQuestion(questions[0] ?? null);
     } catch (cause) {
       setAiError(cause instanceof Error ? cause.message : "生成失败");

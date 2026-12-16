@@ -6,9 +6,12 @@ import {
   AI_DEFAULT_TIMEOUT,
   AI_MAX_TIMEOUT,
   AI_MIN_TIMEOUT,
+  allocateCount,
   buildHeadingMessages,
   buildItemMessages,
   clampCount,
+  dedupeQuestions,
+  filterByType,
   normalizeBaseUrl,
   requestAiQuestions,
   requestChat,
@@ -142,36 +145,85 @@ export async function testAiConnection(input: AiConfigInput): Promise<AiTestResu
 }
 
 /** 生成题目；编号由渲染层决定题量，主进程只做上限保护 */
-export async function generateAiQuestions(input: AiGenerateInput): Promise<AiQuestion[]> {
+export async function generateAiQuestions(
+  input: AiGenerateInput,
+  onProgress?: (done: number, total: number) => void,
+): Promise<AiQuestion[]> {
   const settings = await load();
   if (!settings.baseUrl || !settings.model) {
     throw new Error("还没有配置 AI，请先在托盘打开「AI 设置」");
   }
-  if (!input.title.trim() || !input.content.trim()) {
+  const type = input.type ?? "qa";
+  const count = input.kind === "item" ? 1 : clampCount(input.count);
+  const chunks = input.kind === "scan" ? (input.chunks ?? []) : [];
+  if (input.kind === "scan" ? chunks.length === 0 : !input.title.trim() || !input.content.trim()) {
     throw new Error("没有可出题的内容");
   }
-
-  const count = input.kind === "item" ? 1 : clampCount(input.count);
-  const messages =
-    input.kind === "item"
-      ? buildItemMessages({ question: input.title, answer: input.content, note: input.note })
-      : buildHeadingMessages({ title: input.title, content: input.content, count });
 
   controller?.abort();
   controller = new AbortController();
   const signal = controller.signal;
+
+  if (input.kind === "item") {
+    try {
+      const questions = await requestAiQuestions(
+        {
+          baseUrl: settings.baseUrl,
+          model: settings.model,
+          apiKey: decrypt(settings.key) || undefined,
+          timeoutMs: settings.timeoutMs,
+        },
+        buildItemMessages({ question: input.title, answer: input.content, note: input.note }),
+        count,
+        { signal, allowEmptyAnswer: type === "cloze" },
+      );
+      // 挖空题没带标记等于模型没按格式来，直接丢掉而不是存成普通卡
+      return filterByType(questions, type);
+    } finally {
+      if (controller?.signal === signal) {
+        controller = null;
+      }
+    }
+  }
+
+  // headings 走单块，scan 走多块接力；两者共用同一套请求与过滤
+  const allocated = input.kind === "scan" ? allocateCount(chunks, count) : [];
+  const blocks: Array<{ title: string; content: string; count: number }> =
+    input.kind === "scan"
+      ? chunks.map((chunk, index) => ({
+          title: chunk.title,
+          content: chunk.content,
+          count: allocated[index] ?? 1,
+        }))
+      : [{ title: input.title, content: input.content, count }];
+
   try {
-    return await requestAiQuestions(
-      {
-        baseUrl: settings.baseUrl,
-        model: settings.model,
-        apiKey: decrypt(settings.key) || undefined,
-        timeoutMs: settings.timeoutMs,
-      },
-      messages,
-      count,
-      { signal },
-    );
+    const collected: AiQuestion[] = [];
+    for (let index = 0; index < blocks.length; index += 1) {
+      if (signal.aborted) {
+        throw new Error("已取消");
+      }
+      const block = blocks[index];
+      const questions = await requestAiQuestions(
+        {
+          baseUrl: settings.baseUrl,
+          model: settings.model,
+          apiKey: decrypt(settings.key) || undefined,
+          timeoutMs: settings.timeoutMs,
+        },
+        buildHeadingMessages({
+          title: block.title,
+          content: block.content,
+          count: block.count,
+          type,
+        }),
+        block.count,
+        { signal, allowEmptyAnswer: type === "cloze" },
+      );
+      collected.push(...filterByType(questions, type));
+      onProgress?.(index + 1, blocks.length);
+    }
+    return input.kind === "scan" ? dedupeQuestions(collected) : collected;
   } finally {
     if (controller?.signal === signal) {
       controller = null;

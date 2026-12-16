@@ -2,8 +2,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  allocateCount,
   buildHeadingMessages,
   buildItemMessages,
+  dedupeQuestions,
+  filterByType,
+  planChunks,
   normalizeBaseUrl,
   parseAiQuestions,
   requestChat,
@@ -30,6 +34,76 @@ test("buildHeadingMessages 带上标题、题量并截断过长正文", () => {
   assert.match(messages[1].content, /请基于以上资料出 15 道中文问答题/);
   // 正文被截到 12000 字，加上固定提示后总长度受控
   assert.ok(messages[1].content.length < 12_500);
+});
+
+test("挖空与大题各有自己的提示词", () => {
+  const cloze = buildHeadingMessages({
+    title: "连续性",
+    content: "函数在该点连续",
+    count: 5,
+    type: "cloze",
+  });
+  assert.match(cloze[0].content, /\{\{c1::\.\.\.\}\}/);
+  assert.match(cloze[1].content, /摘出 5 句做挖空卡片/);
+
+  const long = buildHeadingMessages({
+    title: "导数",
+    content: "求导公式",
+    count: 2,
+    type: "long",
+  });
+  assert.match(long[0].content, /大题/);
+  assert.match(long[1].content, /出 2 道大题/);
+});
+
+test("filterByType 丢掉没带挖空标记的题", () => {
+  const questions = [
+    { question: "函数连续的充要条件是 {{c1::极限值等于函数值}}", answer: "" },
+    { question: "函数连续是什么意思？", answer: "极限值等于函数值" },
+  ];
+  assert.equal(filterByType(questions, "cloze").length, 1);
+  assert.equal(filterByType(questions, "qa").length, 2);
+});
+
+test("planChunks 把超长正文切块并跳过空正文", () => {
+  const long = Array.from({ length: 300 }, () => "函数在某点连续的定义与判定").join("\n");
+  const chunks = planChunks(
+    [
+      { title: "长的", content: long },
+      { title: "空的", content: "   " },
+    ],
+    1000,
+  );
+  assert.ok(chunks.length > 1);
+  assert.match(chunks[0].title, /长的（第 1 段）/);
+  assert.ok(chunks.every((chunk) => chunk.content.length <= 1000));
+  assert.ok(chunks.every((chunk) => !chunk.title.startsWith("空的")));
+});
+
+test("planChunks 对短正文保持原样", () => {
+  const chunks = planChunks([{ title: "导数", content: "导数的定义" }], 1000);
+  assert.deepEqual(chunks, [{ title: "导数", content: "导数的定义" }]);
+});
+
+test("allocateCount 每段至少一题，并偏向正文多的段", () => {
+  const chunks = [
+    { title: "a", content: "x".repeat(100) },
+    { title: "b", content: "x".repeat(300) },
+    { title: "c", content: "x".repeat(100) },
+  ];
+  const counts = allocateCount(chunks, 6);
+  assert.equal(counts.length, 3);
+  assert.ok(counts.every((count) => count >= 1));
+  assert.ok(counts[1] > counts[0]);
+});
+
+test("dedupeQuestions 合并相邻段重复出的同一题", () => {
+  const questions = [
+    { question: "函数连续的充要条件是 {{c1::极限值等于函数值}}", answer: "" },
+    { question: "函数连续的充要条件是 极限值等于函数值", answer: "" },
+    { question: "导数的定义是什么？", answer: "增量比的极限" },
+  ];
+  assert.equal(dedupeQuestions(questions).length, 2);
 });
 
 test("buildItemMessages 包含问题、答案和笔记", () => {
@@ -88,6 +162,21 @@ test("parseAiQuestions 对坏数据给出明确错误", () => {
     () => parseAiQuestions('{"questions":[{"question":"","answer":""}]}'),
     /没有返回可用的题目/,
   );
+});
+
+test("parseAiQuestions 允许模型返回空数组表示没有可考内容", () => {
+  assert.deepEqual(parseAiQuestions('{"questions":[]}'), []);
+});
+
+test("parseAiQuestions 在挖空模式下保留空答案", () => {
+  const raw = JSON.stringify({
+    questions: [{ question: "连续的定义是 {{c1::极限值等于函数值}}", answer: "", source: "原文" }],
+  });
+  // 默认（问答/大题）仍然丢掉空答案
+  assert.throws(() => parseAiQuestions(raw), /没有返回可用的题目/);
+  const questions = parseAiQuestions(raw, 15, { allowEmptyAnswer: true });
+  assert.equal(questions.length, 1);
+  assert.equal(questions[0].answer, "");
 });
 
 test("requestChat 正常读取 choices[0].message.content", async () => {

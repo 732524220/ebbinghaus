@@ -1028,8 +1028,13 @@ function registerIpc(): void {
   ipcMain.handle("ai:config-get", () => getAiConfig());
   ipcMain.handle("ai:config-save", (_event, input: AiConfigInput) => saveAiConfig(input));
   ipcMain.handle("ai:test", (_event, input: AiConfigInput) => testAiConnection(input));
-  ipcMain.handle("ai:generate", (_event, input: AiGenerateInput) =>
-    generateAiQuestions(input),
+  ipcMain.handle("ai:generate", (event, input: AiGenerateInput) =>
+    // 分块扫描时把进度推回发起请求的窗口，界面据此显示「3/12 段」
+    generateAiQuestions(input, (done, total) => {
+      if (!event.sender.isDestroyed()) {
+        event.sender.send("ai:progress", { done, total });
+      }
+    }),
   );
   ipcMain.on("ai:cancel", () => cancelAi());
 
