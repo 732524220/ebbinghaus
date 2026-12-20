@@ -52,6 +52,8 @@ export function ImportPdf() {
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const [unsaved, setUnsaved] = useState(false);
+  // 「如何获得 .md」引导弹层：扫描版 PDF 需要先在本地用 MinerU 转成 Markdown
+  const [showMdHelp, setShowMdHelp] = useState(false);
   const [learnedOn, setLearnedOn] = useState(() => todayKey());
   const [manual, setManual] = useState(EMPTY_MANUAL);
   // 新导入但还没保存的讲义，保存时需要把原始字节交给主进程
@@ -861,7 +863,16 @@ export function ImportPdf() {
       <header className="drag-region import-header">
         <div>
           <h1 className="panel-title">讲义</h1>
-          <p className="panel-hint">导入一次讲义（PDF / Word / Markdown），以后按标题勾选每次学到的内容</p>
+          <p className="panel-hint">
+            导入一次讲义（PDF / Word / Markdown），以后按标题勾选每次学到的内容
+            <button
+              className="no-drag"
+              style={{ marginLeft: 8, textDecoration: "underline", fontSize: 12, color: "#2563eb" }}
+              onClick={() => setShowMdHelp(true)}
+            >
+              如何获得 .md？
+            </button>
+          </p>
         </div>
         <button
           className="icon-button no-drag"
@@ -1369,6 +1380,86 @@ export function ImportPdf() {
           </div>
         </div>
       ) : null}
+      {showMdHelp && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0,0,0,.45)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 60,
+          }}
+          onClick={() => setShowMdHelp(false)}
+        >
+          <div
+            className="no-drag"
+            style={{
+              width: 580,
+              maxHeight: "82vh",
+              overflow: "auto",
+              background: "#fff",
+              borderRadius: 12,
+              padding: "20px 22px",
+              fontSize: 13,
+              lineHeight: 1.75,
+              boxShadow: "0 18px 48px rgba(0,0,0,.28)",
+            }}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <strong style={{ fontSize: 15 }}>如何获得可导入的 Markdown？</strong>
+              <button className="icon-button" aria-label="关闭" onClick={() => setShowMdHelp(false)}>
+                ✕
+              </button>
+            </div>
+            <p style={{ margin: "10px 0 6px" }}>
+              「学！」只负责导入 .md。扫描版 PDF（整页图片、没有文字层）需要先用 MinerU 在本地转成 Markdown。
+            </p>
+            <p style={{ margin: "10px 0 4px", fontWeight: 600 }}>步骤</p>
+            <ol style={{ paddingLeft: 20, margin: 0 }}>
+              <li>安装 Python 3.11 或 3.12（3.13 暂不支持）</li>
+              <li>
+                安装依赖与模型（模型约 2GB，只需下载一次）：
+                <pre
+                  style={{
+                    background: "#f1f5f9",
+                    padding: 10,
+                    borderRadius: 8,
+                    fontSize: 12,
+                    overflowX: "auto",
+                    margin: "6px 0",
+                  }}
+                >
+                  {`pip install torch --index-url https://download.pytorch.org/whl/cu124
+pip install "mineru[core]"
+mineru-kit models download --source modelscope --tier standard`}
+                </pre>
+              </li>
+              <li>
+                转换讲义：
+                <pre
+                  style={{
+                    background: "#f1f5f9",
+                    padding: 10,
+                    borderRadius: 8,
+                    fontSize: 12,
+                    overflowX: "auto",
+                    margin: "6px 0",
+                  }}
+                >
+                  {`mineru-kit parse 讲义.pdf -o 讲义.md -f markdown --tier standard`}
+                </pre>
+              </li>
+              <li>回到这里点「导入讲义」，选择生成的 .md 文件</li>
+            </ol>
+            <p style={{ margin: "10px 0 0", color: "#64748b" }}>
+              需要 NVIDIA 显卡（6GB 以上显存），300 页约 25 分钟。若 PDF 本身有文字层，直接用 PDF 导入更快，无需转换。
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

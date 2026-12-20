@@ -1,7 +1,7 @@
 {
   "name": "ebbinghaus",
   "productName": "学！",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "description": "按遗忘曲线提醒复习的本地工具",
