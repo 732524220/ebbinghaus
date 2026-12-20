@@ -813,7 +813,7 @@ function registerIpc(): void {
     const options: OpenDialogOptions = {
       title: "选择讲义",
       properties: ["openFile"],
-      filters: [{ name: "讲义（PDF / Word）", extensions: ["pdf", "docx"] }],
+      filters: [{ name: "讲义（PDF / Word / Markdown）", extensions: ["pdf", "docx", "md"] }],
     };
     const result = win
       ? await dialog.showOpenDialog(win, options)
@@ -836,11 +836,12 @@ function registerIpc(): void {
         data: Uint8Array;
         pageCount: number;
         headings: HeadingDraft[];
-        kind?: "pdf" | "docx";
+        kind?: "pdf" | "docx" | "md";
       },
     ) => {
       const id = randomUUID();
-      const kind = payload.kind === "docx" ? "docx" : "pdf";
+      const kind: Source["kind"] =
+        payload.kind === "docx" || payload.kind === "md" ? payload.kind : "pdf";
       const relative = join("sources", `${id}.${kind}`);
       const absolute = join(app.getPath("userData"), relative);
       await mkdir(dirname(absolute), { recursive: true });
@@ -922,12 +923,16 @@ function registerIpc(): void {
       if (!source) {
         throw new Error("讲义不存在");
       }
-      const fallbackCategory = source.fileName.replace(/\.(pdf|docx)$/i, "");
+      const fallbackCategory = source.fileName.replace(/\.(pdf|docx|md)$/i, "");
       const created: Item[] = [];
 
       for (const headingId of payload.headingIds) {
         const heading = store.getHeading(headingId);
         if (!heading || heading.sourceId !== payload.sourceId) {
+          continue;
+        }
+        // 章节点这类只有标题没有正文的，跳过不建条目，否则复习时会出现空卡片
+        if (!heading.content.trim()) {
           continue;
         }
         const item = store.add({
@@ -937,8 +942,8 @@ function registerIpc(): void {
           learnedOn: payload.learnedOn,
           sourceId: heading.sourceId,
           headingId: heading.id,
-          // docx 没有页码，复习时不要显示「第 1 页」
-          page: source.kind === "docx" ? undefined : heading.page,
+          // 只有 PDF 有页码；docx 与 Markdown 都没有页图，复习时不要显示「第 1 页」
+          page: source.kind === "pdf" || source.kind === undefined ? heading.page : undefined,
         });
         const dataUrl = payload.images?.[heading.id];
         if (dataUrl) {

@@ -111,7 +111,7 @@ const api = {
     data: Uint8Array;
     pageCount: number;
     headings: HeadingDraft[];
-    kind?: "pdf" | "docx";
+    kind?: "pdf" | "docx" | "md";
   }): Promise<{ source: Source; headings: Heading[] }> =>
     ipcRenderer.invoke("sources:create", input),
 

@@ -57,7 +57,7 @@ export interface EbbinghausApi {
     data: Uint8Array;
     pageCount: number;
     headings: HeadingDraft[];
-    kind?: "pdf" | "docx";
+    kind?: "pdf" | "docx" | "md";
   }): Promise<{ source: Source; headings: Heading[] }>;
   listSources(): Promise<Source[]>;
   listHeadings(sourceId: string): Promise<Heading[]>;

@@ -72,8 +72,8 @@ export interface Source {
   pageCount: number;
   /** 导入时间（ISO 字符串） */
   importedAt: string;
-  /** 文件类型；旧数据没有该字段，按 pdf 处理 */
-  kind?: "pdf" | "docx";
+  /** 文件类型；旧数据没有该字段，按 pdf 处理。md 由扫描版 PDF 经 MinerU 转换而来 */
+  kind?: "pdf" | "docx" | "md";
 }
 
 /** 讲义里的一个标题（大标题或小标题） */

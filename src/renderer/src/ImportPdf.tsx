@@ -1,4 +1,4 @@
-// 讲义窗：导入 PDF / Word、核对/修正标题、勾选本次学习范围并加入复习
+// 讲义窗：导入 PDF / Word / Markdown、核对/修正标题、勾选本次学习范围并加入复习
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Heading, Source } from "../../lib/types.ts";
 import {
@@ -10,6 +10,7 @@ import {
 } from "../../lib/pdf-headings.ts";
 import { extractLines, openPdf, renderPageJpeg, type PdfHandle } from "./pdf.ts";
 import { parseDocxFile } from "./docx.ts";
+import { importMarkdown, toHeadingDrafts } from "../../lib/markdown-import.ts";
 import { PageAnnotator } from "./PageAnnotator";
 import { DEFAULT_CATEGORY, todayKey } from "../../lib/scheduler.ts";
 import { planChunks, type AiQuestion, type AiQuestionType } from "../../lib/ai.ts";
@@ -58,7 +59,7 @@ export function ImportPdf() {
     fileName: string;
     data: Uint8Array;
     pageCount: number;
-    kind: "pdf" | "docx";
+    kind: "pdf" | "docx" | "md";
   } | null>(null);
 
   // AI 出题：弹窗、生成状态和预览列表
@@ -72,6 +73,8 @@ export function ImportPdf() {
   const [aiChecked, setAiChecked] = useState<Set<number>>(new Set());
 
   const docRef = useRef<PdfHandle | null>(null);
+  // Markdown 讲义自带的内嵌图：lineIndex → data URL，加入复习时按标题挂上去
+  const mdImagesRef = useRef<Map<number, string>>(new Map());
   // 防止快速切换讲义时旧解析结果覆盖新结果
   const loadToken = useRef(0);
   // 页图预览与标注
@@ -83,8 +86,8 @@ export function ImportPdf() {
   const [docVersion, setDocVersion] = useState(0);
 
   const activeSource = sources.find((source) => source.id === activeId) ?? null;
-  // 当前讲义是不是 Word 文档；docx 没有页码和页图
-  const isDocx = (pending?.kind ?? activeSource?.kind ?? "pdf") === "docx";
+  // 是否为无页码的纯文本讲义（Word / Markdown）；这类讲义没有页图和页码
+  const isPlainText = ["docx", "md"].includes(pending?.kind ?? activeSource?.kind ?? "pdf");
   const pageCount = pending?.pageCount ?? activeSource?.pageCount ?? 0;
 
   async function refreshSources(): Promise<Source[]> {
@@ -102,7 +105,7 @@ export function ImportPdf() {
 
   // 预览页图：按需渲染当前页；翻页就能看到并标注任意一页
   useEffect(() => {
-    if (isDocx || pageCount === 0) {
+    if (isPlainText || pageCount === 0) {
       setPreviewUrl("");
       return;
     }
@@ -128,7 +131,7 @@ export function ImportPdf() {
     return () => {
       cancelled = true;
     };
-  }, [docVersion, previewPage, pageCount, isDocx]);
+  }, [docVersion, previewPage, pageCount, isPlainText]);
 
   // 换讲义后页码可能越界，拉回最后一页
   useEffect(() => {
@@ -169,9 +172,15 @@ export function ImportPdf() {
       return;
     }
     const lower = picked.fileName.toLowerCase();
-    const kind = lower.endsWith(".docx") ? "docx" : lower.endsWith(".pdf") ? "pdf" : "";
+    const kind = lower.endsWith(".docx")
+      ? "docx"
+      : lower.endsWith(".pdf")
+        ? "pdf"
+        : lower.endsWith(".md")
+          ? "md"
+          : "";
     if (!kind) {
-      setError("只支持 PDF 和 docx；旧版 .doc 请用 Word/WPS 另存为 .docx 再导入");
+      setError("只支持 PDF、docx 和 Markdown；旧版 .doc 请用 Word/WPS 另存为 .docx 再导入");
       return;
     }
     const token = ++loadToken.current;
@@ -204,6 +213,63 @@ export function ImportPdf() {
         setPreviewUrl("");
         setAnnotating(false);
         setStatus(`《${picked.fileName}》识别出 ${analysis.headings.length} 个标题`);
+        return;
+      }
+
+      if (kind === "md") {
+        // Markdown 讲义：扫描版 PDF 经 MinerU 转换后的产物，标题层级与正文都在文本里
+        setStatus("正在解析 Markdown…");
+        const text = new TextDecoder().decode(picked.data);
+        const result = importMarkdown(text);
+        if (token !== loadToken.current) {
+          return;
+        }
+        const headingDrafts = toHeadingDrafts(result);
+        if (headingDrafts.length === 0) {
+          setError("没有识别出标题，请确认文件里包含「# 第1章」这类章节标题行");
+          return;
+        }
+        await useDocument(null);
+        // 记下每节第一张图，等加入复习时挂到对应条目上（现有条目只有单张页图字段）
+        mdImagesRef.current = new Map();
+        for (const draft of headingDrafts) {
+          const first = draft.images[0];
+          if (first !== undefined) {
+            const dataUrl = result.images[first - 1];
+            if (dataUrl) mdImagesRef.current.set(draft.lineIndex, dataUrl);
+          }
+        }
+        // Markdown 没有页码，lines 留空；正文直接用草稿里带过来的内容
+        setLines([]);
+        setDrafts(
+          headingDrafts.map((draft, index) => ({
+            id: `new-${index}`,
+            level: draft.level,
+            title: draft.title,
+            page: draft.page,
+            lineIndex: draft.lineIndex,
+            inline: draft.inline,
+            content: draft.content,
+          })),
+        );
+        setPending({ fileName: picked.fileName, data: picked.data, pageCount: 0, kind });
+        setActiveId(null);
+        setSelected(new Set());
+        setUnsaved(true);
+        setPreviewPage(1);
+        setPreviewUrl("");
+        setAnnotating(false);
+        const imageNote =
+          result.images.length > 0
+            ? `，内含 ${result.images.length} 张图（每节取第一张随条目显示）`
+            : "";
+        const gammaNote =
+          result.stats.suspiciousGamma > 0
+            ? `，${result.stats.suspiciousGamma} 处公式可疑（γ 可能应为 y，导入后可手改）`
+            : "";
+        setStatus(
+          `《${picked.fileName}》识别出 ${headingDrafts.length} 个标题${imageNote}${gammaNote}`,
+        );
         return;
       }
 
@@ -277,6 +343,8 @@ export function ImportPdf() {
     try {
       const stored = await window.ebbinghaus.listHeadings(source.id);
       setDrafts(stored.map(toDraft));
+      // 已保存的讲义图片早就落盘了，避免和上一本 Markdown 的缓存串味
+      mdImagesRef.current = new Map();
       setUnsaved(false);
       setPreviewPage(stored[0]?.page ?? 1);
       setPreviewUrl("");
@@ -291,6 +359,14 @@ export function ImportPdf() {
         }
         await useDocument(null);
         setLines(analysis.lines);
+        setStatus(`${stored.length} 个标题 · 可直接勾选标题加入复习`);
+        return;
+      }
+
+      if (source.kind === "md") {
+        // Markdown 讲义无需重新解析标题，内容已随标题一起存在；lines 留空即可
+        await useDocument(null);
+        setLines([]);
         setStatus(`${stored.length} 个标题 · 可直接勾选标题加入复习`);
         return;
       }
@@ -474,7 +550,7 @@ export function ImportPdf() {
       return;
     }
     // 手工标题放在该页第一行之前；docx 没有页码，直接放到末尾
-    const lineIndex = isDocx
+    const lineIndex = isPlainText
       ? lines.length
       : lines.findIndex((line) => line.page >= manual.page);
     const index = lineIndex === -1 ? lines.length : lineIndex;
@@ -483,7 +559,7 @@ export function ImportPdf() {
         id: `manual-${Date.now()}`,
         level: manual.level,
         title,
-        page: isDocx ? 1 : Math.max(1, manual.page),
+        page: isPlainText ? 1 : Math.max(1, manual.page),
         lineIndex: index,
         inline: "",
         content: "",
@@ -504,11 +580,11 @@ export function ImportPdf() {
         title: unit.title,
         chapter:
           unit.chapter === "未分章"
-            ? activeSource?.fileName.replace(/\.(pdf|docx)$/i, "") || "讲义"
+            ? activeSource?.fileName.replace(/\.(pdf|docx|md)$/i, "") || "讲义"
             : unit.chapter,
         path:
           unit.chapter === "未分章"
-            ? `${activeSource?.fileName.replace(/\.(pdf|docx)$/i, "") || "讲义"} > ${unit.title}`
+            ? `${activeSource?.fileName.replace(/\.(pdf|docx|md)$/i, "") || "讲义"} > ${unit.title}`
             : unit.path,
         page: unit.page,
         lineIndex: unit.lineIndex,
@@ -577,6 +653,17 @@ export function ImportPdf() {
             // 单页渲染失败不影响其它单元，复习时只显示文字
           }
           done += 1;
+        }
+      }
+      // Markdown 讲义的图来自解析结果，按标题直接挂上
+      for (const id of ids) {
+        const draft = drafts.find((item) => item.id === id);
+        if (!draft) {
+          continue;
+        }
+        const dataUrl = mdImagesRef.current.get(draft.lineIndex);
+        if (dataUrl) {
+          images[id] = dataUrl;
         }
       }
       const items = await window.ebbinghaus.createUnits({
@@ -774,7 +861,7 @@ export function ImportPdf() {
       <header className="drag-region import-header">
         <div>
           <h1 className="panel-title">讲义</h1>
-          <p className="panel-hint">导入一次 PDF 或 Word，以后按标题勾选每次学到的内容</p>
+          <p className="panel-hint">导入一次讲义（PDF / Word / Markdown），以后按标题勾选每次学到的内容</p>
         </div>
         <button
           className="icon-button no-drag"
@@ -788,7 +875,7 @@ export function ImportPdf() {
       <div className="import-body">
         <aside className="source-column no-drag">
           <button className="primary-button" onClick={() => void importNew()} disabled={busy}>
-            导入 PDF / Word
+            导入讲义
           </button>
 
           <div className="source-list">
@@ -805,7 +892,11 @@ export function ImportPdf() {
                 >
                   <span className="source-name">{source.fileName}</span>
                   <span className="source-meta">
-                    {source.kind === "docx" ? "Word" : `${source.pageCount} 页`}
+                    {source.kind === "docx"
+                      ? "Word"
+                      : source.kind === "md"
+                        ? "Markdown"
+                        : `${source.pageCount} 页`}
                   </span>
                 </button>
               ))
@@ -915,7 +1006,7 @@ export function ImportPdf() {
                             }
                           />
                           <span className="row-meta">
-                            {isDocx ? `${contentLength} 字` : `P${group.chapter.page} · ${contentLength} 字`}
+                            {isPlainText ? `${contentLength} 字` : `P${group.chapter.page} · ${contentLength} 字`}
                           </span>
                           <button
                             className="icon-button"
@@ -951,7 +1042,7 @@ export function ImportPdf() {
                               }
                             />
                             <span className="row-meta">
-                              {isDocx ? "" : `P${item.page} · `}
+                              {isPlainText ? "" : `P${item.page} · `}
                               {lines.length > 0 && unit ? unit.content.length : item.content.length} 字
                             </span>
                             <button
@@ -991,7 +1082,7 @@ export function ImportPdf() {
                     setManual((current) => ({ ...current, title: event.target.value }))
                   }
                 />
-                {isDocx ? null : (
+                {isPlainText ? null : (
                   <input
                     className="page-input"
                     type="number"
@@ -1051,7 +1142,7 @@ export function ImportPdf() {
           )}
         </main>
 
-        {isDocx || (!pending && !activeId) ? null : (
+        {isPlainText || (!pending && !activeId) ? null : (
           <aside className="preview-column no-drag">
             <div className="preview-toolbar">
               <button
