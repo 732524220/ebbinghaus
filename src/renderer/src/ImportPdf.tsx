@@ -11,9 +11,15 @@ import {
 import { extractLines, openPdf, renderPageJpeg, type PdfHandle } from "./pdf.ts";
 import { parseDocxFile } from "./docx.ts";
 import { importMarkdown, toHeadingDrafts } from "../../lib/markdown-import.ts";
+import {
+  applyHeadingPages,
+  readMineruArchive,
+  readPageHeadings,
+} from "../../lib/mineru-archive.ts";
 import { PageAnnotator } from "./PageAnnotator";
 import { DEFAULT_CATEGORY, todayKey } from "../../lib/scheduler.ts";
 import { planChunks, type AiQuestion, type AiQuestionType } from "../../lib/ai.ts";
+import { checkAiQuestion, checksPassed, type AiCheck } from "../../lib/ai-check.ts";
 import { leadSentence, splitCards } from "../../lib/split.ts";
 
 /** 界面上可编辑的标题 */
@@ -56,6 +62,8 @@ export function ImportPdf() {
   const [showMdHelp, setShowMdHelp] = useState(false);
   const [learnedOn, setLearnedOn] = useState(() => todayKey());
   const [manual, setManual] = useState(EMPTY_MANUAL);
+  // Markdown 讲义绑定原 PDF 后才有整页截图；存文件名只用于界面提示
+  const [boundPdf, setBoundPdf] = useState<string | null>(null);
   // 新导入但还没保存的讲义，保存时需要把原始字节交给主进程
   const [pending, setPending] = useState<{
     fileName: string;
@@ -73,6 +81,8 @@ export function ImportPdf() {
   const [aiError, setAiError] = useState("");
   const [aiQuestions, setAiQuestions] = useState<AiQuestion[] | null>(null);
   const [aiChecked, setAiChecked] = useState<Set<number>>(new Set());
+  // 全库题干，用于给新题查重；打开弹窗时取一次
+  const [libraryQuestions, setLibraryQuestions] = useState<string[]>([]);
 
   const docRef = useRef<PdfHandle | null>(null);
   // Markdown 讲义自带的内嵌图：lineIndex → data URL，加入复习时按标题挂上去
@@ -161,6 +171,40 @@ export function ImportPdf() {
     return window.confirm("当前有未保存的标题修改，继续会丢失，确定吗？");
   }
 
+  /** 绑定原 PDF：Markdown 讲义只有页码，要挂整页截图得回到原文件渲染 */
+  async function bindPdf(): Promise<void> {
+    if (busy) {
+      return;
+    }
+    setError("");
+    const picked = await window.ebbinghaus.pickSource();
+    if (!picked) {
+      return;
+    }
+    if (!picked.fileName.toLowerCase().endsWith(".pdf")) {
+      setError("请选择这份讲义对应的原始 PDF");
+      return;
+    }
+    setBusy(true);
+    setStatus("正在打开原 PDF…");
+    try {
+      const doc = await openPdf(picked.data.slice());
+      await useDocument(doc);
+      setBoundPdf(picked.fileName);
+      const maxPage = drafts.reduce((max, draft) => Math.max(max, draft.page), 0);
+      setStatus(
+        maxPage > doc.pageCount
+          ? `已绑定《${picked.fileName}》，但 Markdown 里的页码最大到 ${maxPage}，超过 PDF 的 ${doc.pageCount} 页，确认是同一份文件`
+          : `已绑定《${picked.fileName}》，加入复习时会为每节渲染起始页截图`,
+      );
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "打开 PDF 失败");
+      setStatus("");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function importNew(): Promise<void> {
     if (busy) {
       return;
@@ -180,9 +224,13 @@ export function ImportPdf() {
         ? "pdf"
         : lower.endsWith(".md")
           ? "md"
-          : "";
+          : lower.endsWith(".zip")
+            ? "zip"
+            : "";
     if (!kind) {
-      setError("只支持 PDF、docx 和 Markdown；旧版 .doc 请用 Word/WPS 另存为 .docx 再导入");
+      setError(
+        "只支持 PDF、docx、Markdown 和 MinerU 输出包（.zip）；旧版 .doc 请用 Word/WPS 另存为 .docx 再导入",
+      );
       return;
     }
     const token = ++loadToken.current;
@@ -218,14 +266,29 @@ export function ImportPdf() {
         return;
       }
 
-      if (kind === "md") {
-        // Markdown 讲义：扫描版 PDF 经 MinerU 转换后的产物，标题层级与正文都在文本里
-        setStatus("正在解析 Markdown…");
-        const text = new TextDecoder().decode(picked.data);
+      if (kind === "md" || kind === "zip") {
+        // Markdown 讲义：扫描版 PDF 经 MinerU 转换后的产物，标题层级与正文都在文本里。
+        // zip 是 MinerU 的成包输出，额外带 middle_json.json，可以从中拿到每节的起始页
+        setStatus(kind === "zip" ? "正在读取 MinerU 输出包…" : "正在解析 Markdown…");
+        let text: string;
+        let middleJson = "";
+        let fileName = picked.fileName;
+        if (kind === "zip") {
+          const archive = readMineruArchive(picked.data);
+          text = archive.markdown;
+          middleJson = archive.middleJson;
+          // 讲义本体按 Markdown 存：以后重新打开走同一条 md 分支
+          fileName = picked.fileName.replace(/\.zip$/i, ".md");
+        } else {
+          text = new TextDecoder().decode(picked.data);
+        }
         const result = importMarkdown(text);
         if (token !== loadToken.current) {
           return;
         }
+        // 有 middle_json 才有页码；页码用来在复习时挂原页截图
+        const pageHeadings = readPageHeadings(middleJson);
+        const matched = pageHeadings.length > 0 ? applyHeadingPages(result, pageHeadings) : 0;
         const headingDrafts = toHeadingDrafts(result);
         if (headingDrafts.length === 0) {
           setError("没有识别出标题，请确认文件里包含「# 第1章」这类章节标题行");
@@ -241,7 +304,7 @@ export function ImportPdf() {
             if (dataUrl) mdImagesRef.current.set(draft.lineIndex, dataUrl);
           }
         }
-        // Markdown 没有页码，lines 留空；正文直接用草稿里带过来的内容
+        // Markdown 没有页数，lines 留空；正文直接用草稿里带过来的内容
         setLines([]);
         setDrafts(
           headingDrafts.map((draft, index) => ({
@@ -254,7 +317,14 @@ export function ImportPdf() {
             content: draft.content,
           })),
         );
-        setPending({ fileName: picked.fileName, data: picked.data, pageCount: 0, kind });
+        setPending({
+          fileName,
+          data: new TextEncoder().encode(text),
+          pageCount: 0,
+          kind: "md",
+        });
+        // 换了讲义就作废上一次绑定的原 PDF
+        setBoundPdf(null);
         setActiveId(null);
         setSelected(new Set());
         setUnsaved(true);
@@ -265,12 +335,16 @@ export function ImportPdf() {
           result.images.length > 0
             ? `，内含 ${result.images.length} 张图（每节取第一张随条目显示）`
             : "";
+        const pageNote =
+          matched > 0
+            ? `，已取到 ${matched} 个标题的原页码（可绑定原 PDF 挂整页截图）`
+            : "";
         const gammaNote =
           result.stats.suspiciousGamma > 0
             ? `，${result.stats.suspiciousGamma} 处公式可疑（γ 可能应为 y，导入后可手改）`
             : "";
         setStatus(
-          `《${picked.fileName}》识别出 ${headingDrafts.length} 个标题${imageNote}${gammaNote}`,
+          `《${fileName}》识别出 ${headingDrafts.length} 个标题${imageNote}${pageNote}${gammaNote}`,
         );
         return;
       }
@@ -347,6 +421,7 @@ export function ImportPdf() {
       setDrafts(stored.map(toDraft));
       // 已保存的讲义图片早就落盘了，避免和上一本 Markdown 的缓存串味
       mdImagesRef.current = new Map();
+      setBoundPdf(null);
       setUnsaved(false);
       setPreviewPage(stored[0]?.page ?? 1);
       setPreviewUrl("");
@@ -406,6 +481,12 @@ export function ImportPdf() {
     [drafts],
   );
 
+  // 带真实页码的标题数：大于 0 才值得去绑定原 PDF 挂截图
+  const draftsWithPage = useMemo(
+    () => drafts.filter((draft) => draft.page > 0).length,
+    [drafts],
+  );
+
   const units = useMemo(
     () =>
       buildUnits(
@@ -454,6 +535,45 @@ export function ImportPdf() {
     () => window.ebbinghaus.onAiProgress((progress) => setAiProgress(progress)),
     [],
   );
+
+  // 校验用的原文：与实际发给模型的正文一致
+  const aiSourceText = useMemo(
+    () => aiPlan.parts.map((part) => part.content).join("\n"),
+    [aiPlan],
+  );
+
+  // 打开 AI 弹窗时取一次全库题干，供查重；取不到就不查重
+  useEffect(() => {
+    if (!aiOpen) {
+      return;
+    }
+    let cancelled = false;
+    window.ebbinghaus
+      .listItems()
+      .then((list) => {
+        if (!cancelled) {
+          setLibraryQuestions(list.map((item) => item.question));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [aiOpen]);
+
+  // 每题的风险标记；分段卡是本地切分，不校验
+  const aiChecks: AiCheck[][] | null = useMemo(() => {
+    if (!aiQuestions || aiType === "split") {
+      return null;
+    }
+    return aiQuestions.map((question) =>
+      checkAiQuestion(question, {
+        type: aiType,
+        sourceText: aiSourceText,
+        existing: libraryQuestions,
+      }),
+    );
+  }, [aiQuestions, aiType, aiSourceText, libraryQuestions]);
 
   // 分块提示：只有选中内容超过单次上限时才出现
   const aiChunkHint =
@@ -561,7 +681,8 @@ export function ImportPdf() {
         id: `manual-${Date.now()}`,
         level: manual.level,
         title,
-        page: isPlainText ? 1 : Math.max(1, manual.page),
+        // 手工补的标题拿不到真实页码，填 0 免得复习时去渲染第 1 页
+        page: isPlainText ? 0 : Math.max(1, manual.page),
         lineIndex: index,
         inline: "",
         content: "",
@@ -645,7 +766,8 @@ export function ImportPdf() {
         let done = 0;
         for (const id of ids) {
           const draft = drafts.find((item) => item.id === id);
-          if (!draft) {
+          // 没有页码的标题（手工补的、docx）渲染不了页图，直接用正文
+          if (!draft || draft.page <= 0) {
             continue;
           }
           setStatus(`正在生成页图 ${done + 1}/${ids.length}…`);
@@ -657,10 +779,10 @@ export function ImportPdf() {
           done += 1;
         }
       }
-      // Markdown 讲义的图来自解析结果，按标题直接挂上
+      // Markdown 讲义的自带插图：绑定了原 PDF 时整页截图更可信，就不覆盖
       for (const id of ids) {
         const draft = drafts.find((item) => item.id === id);
-        if (!draft) {
+        if (!draft || images[id]) {
           continue;
         }
         const dataUrl = mdImagesRef.current.get(draft.lineIndex);
@@ -765,7 +887,21 @@ export function ImportPdf() {
         return;
       }
       setAiQuestions(questions);
-      setAiChecked(new Set(questions.map((_question, index) => index)));
+      // 有风险标记的题默认不勾，勾不勾最终还是你自己定
+      const checks = questions.map((question) =>
+        checkAiQuestion(question, {
+          type: aiType,
+          sourceText: aiPlan.parts.map((part) => part.content).join("\n"),
+          existing: libraryQuestions,
+        }),
+      );
+      setAiChecked(
+        new Set(
+          questions
+            .map((_question, index) => index)
+            .filter((index) => checksPassed(checks[index])),
+        ),
+      );
     } catch (cause) {
       setAiError(cause instanceof Error ? cause.message : "AI 出题失败");
     } finally {
@@ -936,9 +1072,21 @@ export function ImportPdf() {
                   </span>
                   <span className="outline-meta">
                     {drafts.length} 个标题
+                    {draftsWithPage > 0 ? ` · ${draftsWithPage} 个带页码` : ""}
+                    {boundPdf ? ` · 已绑定 ${boundPdf}` : ""}
                     {unsaved ? " · 有未保存的修改" : ""}
                   </span>
                 </div>
+                {isPlainText && draftsWithPage > 0 ? (
+                  <button
+                    className="reveal-button"
+                    onClick={() => void bindPdf()}
+                    disabled={busy}
+                    title="选择这份讲义对应的原始 PDF，加入复习时按页码渲染整页截图"
+                  >
+                    {boundPdf ? "换原 PDF" : "绑定原 PDF"}
+                  </button>
+                ) : null}
                 <button
                   className="reveal-button"
                   onClick={() => void saveOutline()}
@@ -1017,7 +1165,8 @@ export function ImportPdf() {
                             }
                           />
                           <span className="row-meta">
-                            {isPlainText ? `${contentLength} 字` : `P${group.chapter.page} · ${contentLength} 字`}
+                            {group.chapter.page > 0 ? `P${group.chapter.page} · ` : ""}
+                            {contentLength} 字
                           </span>
                           <button
                             className="icon-button"
@@ -1053,7 +1202,7 @@ export function ImportPdf() {
                               }
                             />
                             <span className="row-meta">
-                              {isPlainText ? "" : `P${item.page} · `}
+                              {item.page > 0 ? `P${item.page} · ` : ""}
                               {lines.length > 0 && unit ? unit.content.length : item.content.length} 字
                             </span>
                             <button
@@ -1247,6 +1396,7 @@ export function ImportPdf() {
                   共 {aiQuestions.length} 道。这些题目还没有保存：关闭窗口或重新生成会直接丢弃，
                   只有点「加入复习」才会写入。
                   {aiType === "cloze" ? "挖空题看题干即可，{{c1::}} 里的内容就是复习时要补的空。" : ""}
+                  {aiChecks ? "带黄色标记的题没有自动勾选，核对后再勾。" : ""}
                 </p>
                 <div className="ai-question-list">
                   {aiQuestions.map((question, index) => (
@@ -1275,6 +1425,17 @@ export function ImportPdf() {
                       />
                       {question.source ? (
                         <small className="ai-source">依据：{question.source}</small>
+                      ) : null}
+                      {aiChecks?.[index]?.some((check) => !check.passed) ? (
+                        <div className="ai-check-list">
+                          {aiChecks[index]
+                            .filter((check) => !check.passed)
+                            .map((check) => (
+                              <span className="ai-check-badge" key={check.name}>
+                                {check.message}
+                              </span>
+                            ))}
+                        </div>
                       ) : null}
                     </div>
                   ))}
@@ -1438,7 +1599,7 @@ mineru-kit models download --source modelscope --tier standard`}
                 </pre>
               </li>
               <li>
-                转换讲义：
+                转换讲义（`-f zip` 会同时给出 Markdown 和每节的页码）：
                 <pre
                   style={{
                     background: "#f1f5f9",
@@ -1449,10 +1610,17 @@ mineru-kit models download --source modelscope --tier standard`}
                     margin: "6px 0",
                   }}
                 >
-                  {`mineru-kit parse 讲义.pdf -o 讲义.md -f markdown --tier standard`}
+                  {`mineru-kit parse 讲义.pdf -o 讲义.zip -f zip --tier standard`}
                 </pre>
               </li>
-              <li>回到这里点「导入讲义」，选择生成的 .md 文件</li>
+              <li>
+                回到这里点「导入讲义」，选择生成的 .zip（也可以直接选 .md，但那样没有页码，
+                复习时挂不上原页截图）
+              </li>
+              <li>
+                导入后若提示「N 个带页码」，再点「绑定原 PDF」选同一份 PDF，
+                加入复习时就会把每节起始页截成图挂到条目上
+              </li>
             </ol>
             <p style={{ margin: "10px 0 0", color: "#64748b" }}>
               需要 NVIDIA 显卡（6GB 以上显存），300 页约 25 分钟。若 PDF 本身有文字层，直接用 PDF 导入更快，无需转换。

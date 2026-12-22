@@ -966,6 +966,20 @@ body {
   gap: 10px;
 }
 
+/* 撤销上一步：只出现一条，用完即消失 */
+.undo-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 13px;
+}
+
 /* 管理窗里的暂停标记 */
 .manage-suspended {
   margin-right: 6px;
@@ -1251,6 +1265,15 @@ body {
   text-decoration: underline;
   text-decoration-thickness: 2px;
   text-underline-offset: 2px;
+}
+
+/* 公式：独立公式单独成行居中，行内公式跟着文字走 */
+.formula-display {
+  display: block;
+  margin: 8px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  text-align: center;
 }
 
 .format-toolbar {
@@ -1662,6 +1685,21 @@ body.update-page {
 
 .ai-source {
   color: var(--muted);
+}
+
+/* AI 题目的风险标记：只提示，不拦人 */
+.ai-check-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ai-check-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(240, 180, 41, 0.18);
+  color: var(--warning);
+  font-size: 12px;
 }
 
 .modal-actions {

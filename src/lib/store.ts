@@ -167,6 +167,17 @@ export class ItemStore {
     return updated;
   }
 
+  /** 用一份快照整体覆盖条目；撤销上一步用，找不到时报错 */
+  restore(item: Item): Item {
+    const index = this.data.items.findIndex((current) => current.id === item.id);
+    if (index === -1) {
+      throw new Error(`条目不存在：${item.id}`);
+    }
+    this.data.items[index] = item;
+    this.ensureCategory(item.category);
+    return item;
+  }
+
   /** 删除条目；不存在时报错 */
   delete(id: string): void {
     const index = this.data.items.findIndex((item) => item.id === id);

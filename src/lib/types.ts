@@ -4,6 +4,9 @@
 /** 复习时的三级评价：记得 / 模糊 / 忘了 */
 export type Grade = "remembered" | "fuzzy" | "forgotten";
 
+/** 可以撤销的复习操作：评价、明天再来、暂停 */
+export type UndoKind = "review" | "postpone" | "suspend";
+
 /** 一次复习记录，用于回溯和以后升级算法 */
 export interface ReviewRecord {
   /** 复习发生时间（ISO 字符串） */

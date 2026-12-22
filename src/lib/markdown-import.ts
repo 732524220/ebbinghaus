@@ -24,6 +24,8 @@ export interface MarkdownSection {
   cards: MarkdownCard[];
   /** 本节包含的图片序号（对应 importMarkdown 返回的 images 数组，从 1 开始） */
   images: number[];
+  /** 本节在原 PDF 里的起始页（从 1 开始）；0 表示没拿到页码 */
+  page: number;
 }
 
 /** 一章：标题 + 章节点直属卡片（X.1 小节标题常丢，内容会落在这里）+ 各节 */
@@ -35,6 +37,8 @@ export interface MarkdownChapter {
   sections: MarkdownSection[];
   /** 章节点直属卡片里包含的图片序号 */
   images: number[];
+  /** 本章在原 PDF 里的起始页（从 1 开始）；0 表示没拿到页码 */
+  page: number;
 }
 
 /** 导入结果 */
@@ -415,6 +419,7 @@ export function toHeadingDrafts(result: MarkdownImportResult): MarkdownHeadingDr
     chapter: string,
     cards: MarkdownCard[],
     images: number[],
+    page: number,
   ): void => {
     // 章节点是容器，不拆分；只有节会被切成多段
     const groups = level === 1 ? (cards.length > 0 ? [cards] : []) : groupCards(cards);
@@ -424,7 +429,7 @@ export function toHeadingDrafts(result: MarkdownImportResult): MarkdownHeadingDr
         title,
         chapter,
         path: level === 1 ? title : `${chapter} > ${title}`,
-        page: 0,
+        page,
         lineIndex: lineIndex++,
         inline: "",
         images,
@@ -440,8 +445,8 @@ export function toHeadingDrafts(result: MarkdownImportResult): MarkdownHeadingDr
         title: partTitle,
         chapter,
         path: level === 1 ? partTitle : `${chapter} > ${partTitle}`,
-        // Markdown 没有页码与页图，复习时也不该显示「第 N 页」
-        page: 0,
+        // 页码来自 middle_json，没拿到时是 0，复习时不显示「第 N 页」
+        page,
         lineIndex: lineIndex++,
         inline: "",
         // 图片统一挂在第一段，后续落盘时按头条目取第一张
@@ -452,9 +457,9 @@ export function toHeadingDrafts(result: MarkdownImportResult): MarkdownHeadingDr
   };
 
   for (const chapter of result.chapters) {
-    pushGrouped(1, chapter.title, chapter.title, chapter.cards, chapter.images);
+    pushGrouped(1, chapter.title, chapter.title, chapter.cards, chapter.images, chapter.page);
     for (const section of chapter.sections) {
-      pushGrouped(2, section.title, chapter.title, section.cards, section.images);
+      pushGrouped(2, section.title, chapter.title, section.cards, section.images, section.page);
     }
   }
   return drafts;
@@ -509,7 +514,7 @@ export function importMarkdown(md: string): MarkdownImportResult {
       if (level === 1) {
         finishSection();
         if (currentChapter) chapters.push(currentChapter);
-        currentChapter = { title, inferred, cards: [], sections: [], images: [] };
+        currentChapter = { title, inferred, cards: [], sections: [], images: [], page: 0 };
         currentSection = null;
         continue;
       }
@@ -517,12 +522,12 @@ export function importMarkdown(md: string): MarkdownImportResult {
       if (level === 2) {
         if (!currentChapter) {
           // 书的第一章就是 ## 级（第1章 绪论），升级成章
-          currentChapter = { title, inferred, cards: [], sections: [], images: [] };
+          currentChapter = { title, inferred, cards: [], sections: [], images: [], page: 0 };
           currentSection = null;
           continue;
         }
         finishSection();
-        currentSection = { title, cards: [], images: [] };
+        currentSection = { title, cards: [], images: [], page: 0 };
         currentChapter.sections.push(currentSection);
         continue;
       }
@@ -547,6 +552,8 @@ export function importMarkdown(md: string): MarkdownImportResult {
       title: firstSection,
       cards: chapter.cards,
       images: chapter.images,
+      // 这一节是从目录补出来的，正文起点就在章首页附近
+      page: chapter.page,
     });
     chapter.cards = [];
     chapter.images = [];

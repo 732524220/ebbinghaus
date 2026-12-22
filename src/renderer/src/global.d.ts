@@ -1,5 +1,5 @@
 // 预加载脚本暴露给渲染层的接口类型声明
-import type { Grade, Heading, HeadingDraft, Item, Source, WordEntry } from "../../lib/types.ts";
+import type { Grade, Heading, HeadingDraft, Item, Source, UndoKind, WordEntry } from "../../lib/types.ts";
 import type { ImportResult, ImportRow } from "../../lib/csv.ts";
 import type { AnnotationDoc } from "../../lib/annotations.ts";
 import type { UpdateState } from "../../lib/update.ts";
@@ -47,6 +47,7 @@ export interface EbbinghausApi {
   importItems(rows: ImportRow[]): Promise<{ added: number; skipped: number }>;
   listDue(): Promise<Item[]>;
   reviewItem(id: string, grade: Grade): Promise<Item>;
+  undoLast(): Promise<{ kind: UndoKind; item: Item } | null>;
   dueCount(): Promise<number>;
   upcomingDue(): Promise<Array<{ date: string; weekday: number; count: number }>>;
   listTodayWords(): Promise<Item[]>;

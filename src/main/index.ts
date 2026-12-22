@@ -26,7 +26,7 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Grade, Heading, HeadingDraft, Item, Source, WordEntry } from "../lib/types.ts";
+import type { Grade, Heading, HeadingDraft, Item, Source, UndoKind, WordEntry } from "../lib/types.ts";
 import {
   emptyAnnotationDoc,
   isPageNumber,
@@ -68,6 +68,8 @@ import type { AiConfigInput, AiGenerateInput } from "../lib/ai.ts";
 const here = dirname(fileURLToPath(import.meta.url));
 
 let store: ItemStore;
+// 最近一次可撤销的复习操作；只保留一步，重启就失效（撤销是「刚刚点错了」的场景，不需要落盘）
+let pendingUndo: { kind: UndoKind; item: Item } | null = null;
 let quickAddWindow: BrowserWindow | null = null;
 let reviewWindow: BrowserWindow | null = null;
 let practiceWindow: BrowserWindow | null = null;
@@ -510,6 +512,11 @@ function broadcast(channel: string): void {
   }
 }
 
+/** 记下操作前的条目快照，供「撤销上一步」还原 */
+function rememberUndo(kind: UndoKind, before: Item | undefined): void {
+  pendingUndo = before ? { kind, item: structuredClone(before) } : null;
+}
+
 function registerIpc(): void {
   ipcMain.handle(
     "items:add",
@@ -553,11 +560,27 @@ function registerIpc(): void {
   ipcMain.handle("items:list-due", () => store.due());
 
   ipcMain.handle("items:review", async (_event, payload: { id: string; grade: Grade }) => {
+    const before = store.get(payload.id);
     const item = store.review(payload.id, payload.grade);
+    rememberUndo("review", before);
     await store.save();
     refreshTray();
     broadcast("items:changed");
     return item;
+  });
+
+  // 撤销最近一次复习操作：还原条目快照，由界面把卡片拉回原位
+  ipcMain.handle("items:undo", async () => {
+    if (!pendingUndo) {
+      return null;
+    }
+    const entry = pendingUndo;
+    pendingUndo = null;
+    const item = store.restore(entry.item);
+    await store.save();
+    refreshTray();
+    broadcast("items:changed");
+    return { kind: entry.kind, item };
   });
 
   ipcMain.handle("items:count", () => store.countDue());
@@ -585,6 +608,7 @@ function registerIpc(): void {
         suspended?: boolean;
       },
     ) => {
+      const before = store.get(payload.id);
       const item = store.update(payload.id, {
         question: payload.question,
         answer: payload.answer,
@@ -594,6 +618,10 @@ function registerIpc(): void {
         note: payload.note,
         suspended: payload.suspended,
       });
+      // 只有「暂停」值得撤销；改内容、标签有表单可以自己改回去
+      if (payload.suspended === true) {
+        rememberUndo("suspend", before);
+      }
       await store.save();
       refreshTray();
       broadcast("items:changed");
@@ -603,7 +631,9 @@ function registerIpc(): void {
 
   // 手动推后到期日，例如「明天再来」；不改间隔和历史
   ipcMain.handle("items:postpone", async (_event, payload: { id: string; days: number }) => {
+    const before = store.get(payload.id);
     const item = store.postpone(payload.id, payload.days);
+    rememberUndo("postpone", before);
     await store.save();
     refreshTray();
     broadcast("items:changed");
@@ -813,7 +843,9 @@ function registerIpc(): void {
     const options: OpenDialogOptions = {
       title: "选择讲义",
       properties: ["openFile"],
-      filters: [{ name: "讲义（PDF / Word / Markdown）", extensions: ["pdf", "docx", "md"] }],
+      filters: [
+        { name: "讲义（PDF / Word / Markdown / MinerU 包）", extensions: ["pdf", "docx", "md", "zip"] },
+      ],
     };
     const result = win
       ? await dialog.showOpenDialog(win, options)
@@ -942,8 +974,8 @@ function registerIpc(): void {
           learnedOn: payload.learnedOn,
           sourceId: heading.sourceId,
           headingId: heading.id,
-          // 只有 PDF 有页码；docx 与 Markdown 都没有页图，复习时不要显示「第 1 页」
-          page: source.kind === "pdf" || source.kind === undefined ? heading.page : undefined,
+          // docx 没有页码；Markdown 只有从 middle_json 取到页码时才有
+          page: source.kind === "docx" || heading.page <= 0 ? undefined : heading.page,
         });
         const dataUrl = payload.images?.[heading.id];
         if (dataUrl) {

@@ -15,3 +15,12 @@ data.json.corrupt-*
 # 本地开发记录（含本机绝对路径），不随公开仓库发布
 AGENTS.md
 MEMORY.md
+
+# 朋友提供的第三方项目（授权状态不明，只在本地参考）
+朋友亲情提供/
+
+# 投稿与演示素材只留本地，不入库
+docs/screenshots/
+docs/*.docx
+docs/*.mp4
+docs/参赛文案.md

@@ -49,16 +49,70 @@ interface PendingSelection {
   end: number;
 }
 
-/** 用 Range 量出选区在容器纯文本里的偏移，避免手动遍历节点 */
-function textOffset(container: HTMLElement, node: Node, offset: number): number {
-  const range = document.createRange();
-  range.setStart(container, 0);
-  try {
-    range.setEnd(node, offset);
-  } catch {
-    return 0;
+/** 一块节点在源文本里占多少字；公式整块按 data-src-len 算 */
+function sourceLength(node: Node): number {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return (node as Text).data.length;
   }
-  return range.toString().length;
+  if (node.nodeType === Node.ELEMENT_NODE) {
+    const srcLen = (node as HTMLElement).dataset.srcLen;
+    if (srcLen !== undefined) {
+      return Number(srcLen) || 0;
+    }
+  }
+  let total = 0;
+  for (const child of Array.from(node.childNodes)) {
+    total += sourceLength(child);
+  }
+  return total;
+}
+
+/**
+ * 量出选区在容器源文本里的偏移。
+ * 公式渲染后的 DOM 里有大量字形节点，不能直接量渲染文本长度，
+ * 带 data-src-len 的公式整块按源长度计入。
+ */
+function textOffset(container: HTMLElement, node: Node, offset: number): number {
+  let total = 0;
+  let result: number | null = null;
+
+  const visit = (current: Node): void => {
+    if (result !== null) {
+      return;
+    }
+    if (current.nodeType === Node.ELEMENT_NODE) {
+      const srcLen = (current as HTMLElement).dataset.srcLen;
+      if (srcLen !== undefined) {
+        total += Number(srcLen) || 0;
+        // 选区落进公式本身时整体算一块：用户要划的就是这个公式
+        if (current.contains(node)) {
+          result = total;
+        }
+        return;
+      }
+    }
+    if (current === node) {
+      if (current.nodeType === Node.TEXT_NODE) {
+        result = total + offset;
+        return;
+      }
+      for (const child of Array.from(current.childNodes).slice(0, offset)) {
+        total += sourceLength(child);
+      }
+      result = total;
+      return;
+    }
+    if (current.nodeType === Node.TEXT_NODE) {
+      total += (current as Text).data.length;
+      return;
+    }
+    for (const child of Array.from(current.childNodes)) {
+      visit(child);
+    }
+  };
+
+  visit(container);
+  return result ?? 0;
 }
 
 /** 按分类分组，保持原来的到期顺序 */
@@ -120,6 +174,8 @@ export function Review() {
   const [error, setError] = useState("");
   // 当前选中的文字，用于高亮/下划线；null 表示没有选区
   const [pending, setPending] = useState<PendingSelection | null>(null);
+  // 上一步可撤销的操作：评价 / 明天再来 / 暂停；只留一步
+  const [undo, setUndo] = useState<{ id: string; label: string; index: number } | null>(null);
   // 笔记编辑中的草稿，null 表示不在编辑状态
   const [noteDraft, setNoteDraft] = useState<string | null>(null);
   // 页图是否处于标注编辑状态；默认只读，点「标注」才进入
@@ -153,6 +209,7 @@ export function Review() {
       setMode("review");
       setSession([]);
       setIndex(0);
+      setUndo(null);
       setWrong([]);
       setRetryWrong([]);
       setRevealed({});
@@ -177,6 +234,7 @@ export function Review() {
     setMode("review");
     setSession(queue);
     setIndex(0);
+    setUndo(null);
     setWrong([]);
     setRetryWrong([]);
     setRevealed({});
@@ -192,6 +250,7 @@ export function Review() {
     setMode("retry");
     setSession(queue);
     setIndex(0);
+    setUndo(null);
     setRetryWrong([]);
     setRevealed({});
     setPageImages({});
@@ -205,6 +264,7 @@ export function Review() {
   function backToIntro(): void {
     setStarted(false);
     setMode("review");
+    setUndo(null);
     setWrong([]);
     setRetryWrong([]);
     setRevealed({});
@@ -232,12 +292,15 @@ export function Review() {
       return;
     }
     setError("");
+    const target = current;
+    const position = index;
     try {
-      await window.ebbinghaus.postponeItem(current.id, 1);
+      await window.ebbinghaus.postponeItem(target.id, 1);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
       return;
     }
+    setUndo({ id: target.id, label: "已推到明天", index: position });
     dropCurrentFromQueue();
   }
 
@@ -247,13 +310,51 @@ export function Review() {
       return;
     }
     setError("");
+    const target = current;
+    const position = index;
     try {
-      await window.ebbinghaus.updateItem(current.id, { suspended: true });
+      await window.ebbinghaus.updateItem(target.id, { suspended: true });
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
       return;
     }
+    setUndo({ id: target.id, label: "已暂停", index: position });
     dropCurrentFromQueue();
+  }
+
+  /** 撤销上一步：数据回滚到操作前，并把卡片拉回原位 */
+  async function undoLast(): Promise<void> {
+    if (!undo) {
+      return;
+    }
+    const target = undo;
+    setUndo(null);
+    setError("");
+    try {
+      const restored = await window.ebbinghaus.undoLast();
+      if (!restored) {
+        return;
+      }
+      const item = restored.item;
+      setSession((queue) => {
+        const exists = queue.some((entry) => entry.id === item.id);
+        if (exists) {
+          return queue.map((entry) => (entry.id === item.id ? item : entry));
+        }
+        // 被移出队列的卡片（明天再来 / 暂停）按原位置插回去
+        const at = Math.min(target.index, queue.length);
+        return [...queue.slice(0, at), item, ...queue.slice(at)];
+      });
+      const position = session.findIndex((entry) => entry.id === item.id);
+      setIndex(position >= 0 ? position : Math.min(target.index, session.length));
+      setRevealed((current) => {
+        const next = { ...current };
+        delete next[item.id];
+        return next;
+      });
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    }
   }
 
   function dropCurrentFromQueue(): void {
@@ -327,12 +428,15 @@ export function Review() {
     try {
       setError("");
       if (mode === "review") {
+        const position = index;
         try {
           await window.ebbinghaus.reviewItem(item.id, value);
         } catch (caught) {
           setError(caught instanceof Error ? caught.message : String(caught));
           return;
         }
+        const label = GRADES.find((entry) => entry.grade === value)?.label ?? "";
+        setUndo({ id: item.id, label: `已记为「${label}」`, index: position });
         if (value !== "remembered") {
           setWrong((current) => [...current, item]);
         }
@@ -638,7 +742,16 @@ export function Review() {
           </button>
         </div>
       ) : finished ? (
-        mode === "retry" ? (
+        <>
+          {undo ? (
+            <p className="undo-bar">
+              <span>{undo.label}</span>
+              <button className="link-button no-drag" onClick={() => void undoLast()}>
+                撤销
+              </button>
+            </p>
+          ) : null}
+          {mode === "retry" ? (
           <div className="empty">
             <p>错题重练完成。</p>
             <p className="meta">
@@ -689,7 +802,8 @@ export function Review() {
               </button>
             </div>
           </div>
-        )
+          )}
+        </>
       ) : current ? (
         <div className="card-list single-card-list">
           <div className="single-card-head">
@@ -708,6 +822,14 @@ export function Review() {
               </div>
             ) : null}
           </div>
+          {undo ? (
+            <p className="undo-bar">
+              <span>{undo.label}</span>
+              <button className="link-button no-drag" onClick={() => void undoLast()}>
+                撤销
+              </button>
+            </p>
+          ) : null}
           {error ? <p className="error-text">{error}</p> : null}
 
           {current.kind === "word" && current.answer.trim() ? (

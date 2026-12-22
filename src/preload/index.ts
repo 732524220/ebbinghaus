@@ -1,6 +1,6 @@
 // 预加载脚本：只暴露必要的方法，渲染层拿不到 Node 能力
 import { contextBridge, ipcRenderer } from "electron";
-import type { Grade, Heading, HeadingDraft, Item, Source, WordEntry } from "../lib/types.ts";
+import type { Grade, Heading, HeadingDraft, Item, Source, UndoKind, WordEntry } from "../lib/types.ts";
 import type { ImportResult, ImportRow } from "../lib/csv.ts";
 import type { AnnotationDoc } from "../lib/annotations.ts";
 import type { UpdateState } from "../lib/update.ts";
@@ -84,6 +84,10 @@ const api = {
   /** 提交一次复习评价 */
   reviewItem: (id: string, grade: Grade): Promise<Item> =>
     ipcRenderer.invoke("items:review", { id, grade }),
+
+  /** 撤销最近一次复习操作（评价 / 明天再来 / 暂停）；没有可撤销的操作时返回 null */
+  undoLast: (): Promise<{ kind: UndoKind; item: Item } | null> =>
+    ipcRenderer.invoke("items:undo"),
 
   /** 今日待复习数量 */
   dueCount: (): Promise<number> => ipcRenderer.invoke("items:count"),
